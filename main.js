@@ -5,6 +5,7 @@ const { Decoration, ViewPlugin } = require('@codemirror/view');
 const { RangeSetBuilder } = require('@codemirror/state');
 const { syntaxTree, tokenClassNodeProp } = require('@codemirror/language');
 const http = require('http');
+const fs = require('fs');
 
 const CITE_RX = /(?<![A-Za-z0-9_@.])@([A-Za-z][A-Za-z0-9_:.\-]*[A-Za-z0-9])/g;
 const LOCATOR_RX = /^\s*,\s*(?:pp?\.\s*)?(\d+)(?![\d:])/;
@@ -278,7 +279,12 @@ class ZoteroCiteLinks extends Plugin {
   async findAttachment(citekey) {
     for (const lib of this.libraryNames) {
       const attachments = await bbtRpc(this.settings.zoteroPort, 'item.attachments', [citekey, lib]);
-      const best = pickAttachment(attachments);
+      // BBT reports `path: null` for files never downloaded, but may still give
+      // a path for a file that has since gone missing, so check the disk too.
+      const onDisk = Array.isArray(attachments)
+        ? attachments.filter((a) => a && a.path && fs.existsSync(a.path))
+        : attachments;
+      const best = pickAttachment(onDisk);
       if (best) return best;
     }
     return null;

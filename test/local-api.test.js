@@ -154,3 +154,30 @@ test('found citekey opens the page-corrected URL', async () => {
     assert.deepStrictEqual(opened, [`zotero://open-pdf/groups/${GROUP}/items/YGTSGDFR?page=24`]);
   } finally { srv.close(); }
 });
+
+test('Better BibTeX path skips attachments whose file is gone from disk', async () => {
+  const os = require('os'); const fs = require('fs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zcl-'));
+  const present = path.join(dir, 'Smith 2020 (1).pdf');
+  fs.writeFileSync(present, '%PDF');
+  const attachments = [
+    { open: 'zotero://open-pdf/library/items/GONE0001', path: path.join(dir, 'Smith 2020.pdf') },
+    { open: 'zotero://open-pdf/library/items/HERE0001', path: present },
+  ];
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { method } = JSON.parse(body || '{}');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: method === 'item.attachments' ? attachments : [] }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const p = new ZCL();
+    p.settings = { zoteroPort: srv.address().port, modifier: 'mod' };
+    const a = await p.findAttachment('Smith2020');
+    assert.strictEqual(a.open, 'zotero://open-pdf/library/items/HERE0001');
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true }); }
+});
