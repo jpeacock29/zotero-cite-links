@@ -1,11 +1,12 @@
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform, loadPdfJs } = require('obsidian');
 const { Decoration, ViewPlugin } = require('@codemirror/view');
 const { RangeSetBuilder } = require('@codemirror/state');
 const { syntaxTree, tokenClassNodeProp } = require('@codemirror/language');
 const http = require('http');
 const fs = require('fs');
+const { fileURLToPath } = require('url');
 
 const CITE_RX = /(?<![A-Za-z0-9_@.])@([A-Za-z][A-Za-z0-9_:.\-]*[A-Za-z0-9])/g;
 const LOCATOR_RX = /^\s*,\s*(?:pp?\.\s*)?(\d+)(?![\d:])/;
@@ -75,8 +76,8 @@ function localApiGet(port, path) {
         res.on('data', (chunk) => { data += chunk; });
         res.on('end', () => {
           let json = null;
-          try { json = JSON.parse(data); } catch { /* non-JSON error body */ }
-          resolve({ status: res.statusCode, json });
+          try { json = JSON.parse(data); } catch { /* plain-text body */ }
+          resolve({ status: res.statusCode, json, text: data });
         });
       }
     );
@@ -103,27 +104,132 @@ function toPageAnnotations(children) {
   return out;
 }
 
-function computePageParam(annotations, requestedPage) {
-  if (!requestedPage) return null;
-  const n = Number(requestedPage);
-  if (!Number.isFinite(n)) return null;
-  if (!Array.isArray(annotations) || annotations.length === 0) {
-    return String(requestedPage);
-  }
-  const labelToIdx = new Map();
-  let maxIdx = -1;
-  for (const a of annotations) {
-    const label = a && a.annotationPageLabel;
+// --- Page locators -----------------------------------------------------------
+// A citation's locator is the page number printed in the source ("p. 85"),
+// which often differs from the PDF page (front matter, journal pagination).
+// computePageParam turns it into a 1-based PDF page using, in order:
+//   1. an annotation on a page with that label (exact, from Zotero)
+//   2. the PDF's own page labels (exact; ignored when they're just 1..N)
+//   3. the offset between label and PDF page implied by the annotations
+//   4. the offset implied by page numbers printed on the pages themselves
+//   5. the locator as a plain PDF page number
+// It returns null (open without a page) when none of these lands in range.
+
+const NUMERIC = /^\d+$/;
+
+function annotationPage(annotations, label) {
+  for (const a of Array.isArray(annotations) ? annotations : []) {
     const idx = a && a.annotationPosition && a.annotationPosition.pageIndex;
-    if (label != null && typeof idx === 'number') {
-      labelToIdx.set(String(label), idx);
-      if (idx > maxIdx) maxIdx = idx;
+    if (a && a.annotationPageLabel != null && String(a.annotationPageLabel) === String(label)
+        && typeof idx === 'number') {
+      return idx + 1;
     }
   }
-  const exact = labelToIdx.get(String(requestedPage));
-  if (typeof exact === 'number') return String(exact + 1);
-  if (maxIdx >= 0 && n > maxIdx + 1) return '1';
-  return String(requestedPage);
+  return null;
+}
+
+// Most common (label - PDF page) among numerically labelled annotations.
+function offsetFromAnnotations(annotations) {
+  const counts = new Map();
+  for (const a of Array.isArray(annotations) ? annotations : []) {
+    const label = a && a.annotationPageLabel != null ? String(a.annotationPageLabel) : '';
+    const idx = a && a.annotationPosition && a.annotationPosition.pageIndex;
+    if (!NUMERIC.test(label) || typeof idx !== 'number') continue;
+    const off = Number(label) - (idx + 1);
+    counts.set(off, (counts.get(off) || 0) + 1);
+  }
+  let best = null; let bestN = 0;
+  for (const [off, n] of counts) if (n > bestN) { best = off; bestN = n; }
+  return best;
+}
+
+// PDF page labels are only informative if they differ from plain 1..N.
+function meaningfulLabels(labels) {
+  if (!Array.isArray(labels) || labels.length === 0) return null;
+  return labels.every((l, i) => String(l) === String(i + 1)) ? null : labels;
+}
+
+// samples: [{ pageNumber (1-based), height, items: [{ str, y }] }] from a few
+// pages. Page numbers sit in the header or footer as a lone number; vote on
+// the offset (printed - PDF page) they imply and accept a clear winner.
+const PRINTED_NUM = /^[\s\-–—]*(\d{1,4})[\s\-–—]*$/;
+function offsetFromPageText(samples) {
+  const votes = new Map();
+  for (const s of Array.isArray(samples) ? samples : []) {
+    const seen = new Set();
+    for (const it of s.items || []) {
+      const m = String(it.str).match(PRINTED_NUM);
+      if (!m || !s.height) continue;
+      const rel = it.y / s.height;
+      if (rel > 0.12 && rel < 0.88) continue; // not in a header/footer band
+      const off = Number(m[1]) - s.pageNumber;
+      if (seen.has(off)) continue;
+      seen.add(off);
+      votes.set(off, (votes.get(off) || 0) + 1);
+    }
+  }
+  const ranked = [...votes].sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) return null;
+  const [off, n] = ranked[0];
+  const runnerUp = ranked[1] ? ranked[1][1] : 0;
+  const needed = Math.min(3, Math.max(2, Math.ceil(samples.length / 3)));
+  return n >= needed && n > runnerUp ? off : null;
+}
+
+function computePageParam(requestedPage, info = {}) {
+  if (!requestedPage) return null;
+  const req = String(requestedPage).trim();
+  const n = Number(req);
+  const { annotations, labels, textOffset, numPages } = info;
+  const inRange = (p) => Number.isInteger(p) && p >= 1 && (!numPages || p <= numPages);
+
+  const viaAnnotation = annotationPage(annotations, req);
+  if (viaAnnotation) return String(viaAnnotation);
+
+  const pdfLabels = meaningfulLabels(labels);
+  if (pdfLabels) {
+    const i = pdfLabels.findIndex((l) => l != null && String(l).toLowerCase() === req.toLowerCase());
+    if (i >= 0) return String(i + 1);
+  }
+
+  if (!Number.isFinite(n)) return null;
+  for (const off of [offsetFromAnnotations(annotations), textOffset]) {
+    if (off != null && inRange(n - off)) return String(n - off);
+  }
+  return inRange(n) ? String(n) : null;
+}
+
+// Reads what computePageParam needs from the PDF itself. `pdfjs` is the
+// pdf.js module (Obsidian's bundled copy via loadPdfJs, or pdfjs-dist in tests).
+async function readPdfPageInfo(pdfjs, filePath, maxSamples = 12) {
+  const data = new Uint8Array(await fs.promises.readFile(filePath));
+  const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
+  try {
+    const numPages = doc.numPages;
+    let labels = null;
+    try { labels = meaningfulLabels(await doc.getPageLabels()); } catch { /* none */ }
+    let textOffset = null;
+    if (!labels) {
+      const step = Math.max(1, Math.floor(numPages / maxSamples));
+      const samples = [];
+      for (let p = 1; p <= numPages && samples.length < maxSamples; p += step) {
+        const page = await doc.getPage(p);
+        const height = page.getViewport({ scale: 1 }).height;
+        const tc = await page.getTextContent();
+        samples.push({
+          pageNumber: p,
+          height,
+          items: tc.items.filter((it) => it && typeof it.str === 'string')
+            .map((it) => ({ str: it.str, y: it.transform ? it.transform[5] : 0 })),
+        });
+        page.cleanup();
+      }
+      textOffset = offsetFromPageText(samples);
+    }
+    return { numPages, labels, textOffset };
+  } finally {
+    await doc.destroy();
+  }
 }
 
 // Better BibTeX's item.attachments returns only { open, path, annotations? }
@@ -354,7 +460,12 @@ class ZoteroCiteLinks extends Plugin {
       const attKey = String(best.href).split('/').pop();
       const kids = await localApiGet(port, `/api/${lib.api}/items/${attKey}/children`);
       const annotations = kids && kids.status === 200 ? toPageAnnotations(kids.json) : [];
-      return { openUrl: `zotero://open-pdf/${lib.zotero}/items/${attKey}`, annotations };
+      let filePath = null;
+      const u = await localApiGet(port, `/api/${lib.api}/items/${attKey}/file/view/url`);
+      if (u && u.status === 200 && /^file:/.test(u.text)) {
+        try { filePath = fileURLToPath(u.text.trim()); } catch { /* leave null */ }
+      }
+      return { openUrl: `zotero://open-pdf/${lib.zotero}/items/${attKey}`, annotations, filePath };
     }
     return null;
   }
@@ -368,10 +479,26 @@ class ZoteroCiteLinks extends Plugin {
       attachment = await this.findAttachment(citekey);
     }
     if (attachment) {
-      return { openUrl: attachment.open, annotations: attachment.annotations || [] };
+      return { openUrl: attachment.open, annotations: attachment.annotations || [], filePath: attachment.path };
     }
     const selectUrl = await this.findSelectUrl(citekey);
     return selectUrl ? { openUrl: selectUrl, annotations: null } : null;
+  }
+
+  // Cached per file and modification time; any failure just means no extra info.
+  async pdfPageInfo(filePath) {
+    try {
+      const { mtimeMs } = await fs.promises.stat(filePath);
+      const cacheKey = `${filePath}|${mtimeMs}`;
+      this.pdfInfoCache = this.pdfInfoCache || new Map();
+      if (!this.pdfInfoCache.has(cacheKey)) {
+        const pdfjs = this.pdfjs || (this.pdfjs = await loadPdfJs());
+        this.pdfInfoCache.set(cacheKey, await readPdfPageInfo(pdfjs, filePath));
+      }
+      return this.pdfInfoCache.get(cacheKey);
+    } catch {
+      return {};
+    }
   }
 
   async openCitation(citekey, page) {
@@ -390,10 +517,14 @@ class ZoteroCiteLinks extends Plugin {
       );
       return null;
     }
-    const { openUrl, annotations } = resolved;
+    const { openUrl, annotations, filePath } = resolved;
     let finalUrl = openUrl;
-    if (openUrl.includes('open-pdf')) {
-      const pageParam = computePageParam(annotations, page);
+    if (openUrl.includes('open-pdf') && page) {
+      const info = { annotations };
+      if (!annotationPage(annotations, page) && filePath && /\.pdf$/i.test(filePath)) {
+        Object.assign(info, await this.pdfPageInfo(filePath));
+      }
+      const pageParam = computePageParam(page, info);
       if (pageParam) finalUrl = `${openUrl}?page=${pageParam}`;
     }
     window.open(finalUrl);
@@ -551,4 +682,7 @@ class ZCLSettingTab extends PluginSettingTab {
 
 module.exports = ZoteroCiteLinks;
 // Exposed for tests; not part of the plugin API.
-module.exports._test = { pickAttachment, isSupplementary, computePageParam, toPageAnnotations };
+module.exports._test = {
+  pickAttachment, isSupplementary, computePageParam, toPageAnnotations,
+  offsetFromAnnotations, offsetFromPageText, meaningfulLabels, readPdfPageInfo,
+};

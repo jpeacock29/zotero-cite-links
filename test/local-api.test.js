@@ -76,7 +76,7 @@ test('exact citekey match in a group library opens its best attachment, page-cor
   try {
     const r = await p.resolveOpenUrl('Gifford');
     assert.strictEqual(r.openUrl, `zotero://open-pdf/groups/${GROUP}/items/YGTSGDFR`);
-    assert.strictEqual(computePageParam(r.annotations, '93'), '24');
+    assert.strictEqual(computePageParam('93', { annotations: r.annotations }), '24');
   } finally { srv.close(); }
 });
 
