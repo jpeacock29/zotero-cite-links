@@ -407,7 +407,7 @@ class ZoteroClient {
     this.localLibs = null;
     this.suggestCache.clear();
     const [local, bbtOk] = await Promise.all([this.localLibraries(), this.refreshBbtLibraries()]);
-    return { local: local.libs, bbt: bbtOk ? this.bbtLibraryNames : null };
+    return { local: local.libs, localStatus: local.status, bbt: bbtOk ? this.bbtLibraryNames : null };
   }
 
   async resolve(citekey) {
@@ -725,10 +725,13 @@ class ZoteroCiteLinks extends Plugin {
       id: 'refresh-libraries',
       name: 'Refresh Zotero library list',
       callback: async () => {
-        const { local, bbt } = await this.client.refreshLibraries();
+        const { local, localStatus, bbt } = await this.client.refreshLibraries();
         if (local) this.notify(`searching via Zotero's local API (${local.length} libraries).`);
         else if (bbt) this.notify(`searching via Better BibTeX (${bbt.join(', ')}).`);
-        else this.notify(this.unreachableMessage());
+        else if (localStatus === 'disabled') {
+          this.notify("Zotero's local API is off and Better BibTeX didn't answer. Enable the local API "
+            + '(Zotero → Settings → Advanced) or install Better BibTeX.');
+        } else this.notify(this.unreachableMessage());
       },
     });
   }

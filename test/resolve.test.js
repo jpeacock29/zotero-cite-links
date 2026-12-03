@@ -115,3 +115,17 @@ test('unsafe values from Zotero never reach a URL', async () => {
   assert.ok(!T.SAFE_ZOTERO_URL.test('javascript:alert(1)'));
   assert.ok(!T.SAFE_ZOTERO_URL.test('zotero://open-pdf/library/items/../../x'));
 });
+
+test('refresh reports which source is in use, or why none is', async () => {
+  const z = await startFakeZotero({ localApi: false, bbt: { groups: [] } });
+  try {
+    assert.strictEqual((await client(z).refreshLibraries()).bbt.length, 1); // BBT answered
+  } finally { z.close(); }
+  const off = await startFakeZotero({ localApi: false });
+  // No BBT on this fake: make user.groups fail.
+  try {
+    const c = client(off);
+    c.refreshBbtLibraries = async () => false;
+    assert.deepStrictEqual(await c.refreshLibraries(), { local: null, localStatus: 'disabled', bbt: null });
+  } finally { off.close(); }
+});
