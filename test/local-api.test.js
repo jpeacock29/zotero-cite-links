@@ -52,6 +52,7 @@ function fakeZotero(mode) {
         res.end(typeof body === 'string' ? body : JSON.stringify(body));
       };
       if (mode === 'disabled' && u.pathname.startsWith('/api/')) return send(403, 'Local API is not enabled');
+      if (u.pathname === '/connector/ping') { res.writeHead(200); return res.end('Zotero is running'); }
       if (u.pathname === '/api/users/0/groups') return send(200, [{ id: GROUP, data: { id: GROUP, name: 'Main' } }]);
       if (u.pathname === '/api/users/0/items/top') return send(200, []);
       if (u.pathname === `/api/groups/${GROUP}/items/top`) return send(200, ITEMS[u.searchParams.get('q')] || []);
@@ -102,9 +103,8 @@ test('local API disabled: falls back to Better BibTeX path and hints once', asyn
     assert.strictEqual(await p.resolveViaLocalApi('Gifford'), null);
     await p.resolveViaLocalApi('Gifford');
     assert.strictEqual(notices.length, 1);
-    // No BBT on the fake server either, so the last-resort select link is used.
-    const r = await p.resolveOpenUrl('Gifford');
-    assert.strictEqual(r.openUrl, 'zotero://select/items/@Gifford');
+    // No BBT on the fake server either, so nothing resolves.
+    assert.strictEqual(await p.resolveOpenUrl('Gifford'), null);
   } finally { srv.close(); }
 });
 
@@ -120,4 +120,37 @@ test('toPageAnnotations keeps only annotations and parses positions', () => {
   const a = toPageAnnotations(CHILDREN.YGTSGDFR);
   assert.deepStrictEqual(a, [{ annotationPageLabel: '93', annotationPosition: { pageIndex: 23, rects: [] } }]);
   assert.deepStrictEqual(toPageAnnotations(null), []);
+});
+
+test('unknown citekey: notice says not found, nothing opened', async () => {
+  notices.length = 0;
+  const opened = [];
+  global.window = { open: (u) => opened.push(u) };
+  const { p, srv } = await plugin('enabled');
+  try {
+    assert.strictEqual(await p.openCitation('NoSuchKey2099', null), null);
+    assert.deepStrictEqual(opened, []);
+    assert.match(notices.at(-1), /@NoSuchKey2099 not found in Zotero/);
+  } finally { srv.close(); }
+});
+
+test('Zotero not running: notice says so, nothing opened', async () => {
+  notices.length = 0;
+  const opened = [];
+  global.window = { open: (u) => opened.push(u) };
+  const p = new ZCL();
+  p.settings = { zoteroPort: 1, modifier: 'mod' };
+  assert.strictEqual(await p.openCitation('Gifford', null), null);
+  assert.deepStrictEqual(opened, []);
+  assert.match(notices.at(-1), /couldn't reach Zotero on port 1/);
+});
+
+test('found citekey opens the page-corrected URL', async () => {
+  const opened = [];
+  global.window = { open: (u) => opened.push(u) };
+  const { p, srv } = await plugin('enabled');
+  try {
+    await p.openCitation('Gifford', '93');
+    assert.deepStrictEqual(opened, [`zotero://open-pdf/groups/${GROUP}/items/YGTSGDFR?page=24`]);
+  } finally { srv.close(); }
 });

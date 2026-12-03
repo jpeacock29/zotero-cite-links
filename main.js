@@ -364,20 +364,32 @@ class ZoteroCiteLinks extends Plugin {
     if (attachment) {
       return { openUrl: attachment.open, annotations: attachment.annotations || [] };
     }
-    let selectUrl = await this.findSelectUrl(citekey);
-    if (!selectUrl) selectUrl = `zotero://select/items/@${citekey}`;
-    return { openUrl: selectUrl, annotations: null };
+    const selectUrl = await this.findSelectUrl(citekey);
+    return selectUrl ? { openUrl: selectUrl, annotations: null } : null;
   }
 
   async openCitation(citekey, page) {
     if (!citekey) return;
-    const { openUrl, annotations } = await this.resolveOpenUrl(citekey);
+    const resolved = await this.resolveOpenUrl(citekey);
+    if (!resolved) {
+      // Zotero answers /connector/ping whenever it's running, add-ons or not.
+      const port = this.settings.zoteroPort;
+      const ping = await localApiGet(port, '/connector/ping');
+      new Notice(
+        ping && ping.status === 200
+          ? `Zotero Cite Links: citation key @${citekey} not found in Zotero.`
+          : `Zotero Cite Links: couldn't reach Zotero on port ${port}. Is it running?`
+      );
+      return null;
+    }
+    const { openUrl, annotations } = resolved;
     let finalUrl = openUrl;
     if (openUrl.includes('open-pdf')) {
       const pageParam = computePageParam(annotations, page);
       if (pageParam) finalUrl = `${openUrl}?page=${pageParam}`;
     }
     window.open(finalUrl);
+    return finalUrl;
   }
 
   processReadingMode(rootEl) {
