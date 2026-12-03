@@ -1,26 +1,22 @@
 # Zotero Cite Links
 
-Cmd-click a Pandoc-style `@citekey` in an Obsidian note to open the cited PDF in Zotero — at the page from the citation's locator, matched to the page numbers printed in the source. Type `@` to autocomplete citekeys from your Zotero library.
+Cmd-click (Ctrl-click on Windows and Linux) a Pandoc-style `@citekey` in an Obsidian note to open the cited PDF in Zotero at the cited page. Type `@` to autocomplete citekeys from your Zotero library.
 
-`[@hickman1987, p. 8]` → Cmd-click `hickman1987` → Zotero opens the linked PDF at page 8.
+`[@hickman1987, p. 8]` → Cmd-click `hickman1987` → Zotero opens the PDF at printed page 8.
 
 ## Why
 
-Obsidian's citation-aware plugins (e.g. Pandoc Reference List) show a bibliography sidebar and tooltips, but their best "open" action drops you in the Zotero collection view — you still have to navigate to the PDF and the page yourself. This plugin closes the last step.
+Obsidian's citation plugins show bibliographies and tooltips, but opening a source still means finding the PDF in Zotero and scrolling to the page yourself. This plugin takes you straight there.
 
 ## Requirements
 
-- Obsidian 1.4.0+ (desktop only — uses Node `http` against localhost).
+- Obsidian 1.4.0 or later, desktop only.
 - [Zotero](https://www.zotero.org/), running.
 - **Recommended setup:**
   1. Turn on Zotero's local API (Zotero 8 or later): Zotero → Settings → Advanced → *Allow other applications on this computer to communicate with Zotero*.
   2. Install [Better BibTeX](https://retorque.re/zotero-better-bibtex/) to generate citation keys.
 
 The plugin works with just one of these. Without the local API, it falls back to Better BibTeX. Without Better BibTeX, it still works, but Zotero doesn't create citation keys on its own, so you'd have to fill in each item's Citation Key field yourself.
-
-This plugin communicates only with your local Zotero (its local API and Better BibTeX's JSON-RPC endpoint) over `127.0.0.1`, to resolve citation keys to their PDF attachments and page locators — no data leaves your machine, and it makes no other network requests.
-
-**Files outside your vault:** to map a citation's printed page number to the right PDF page, the plugin reads (never writes) the cited PDF from your Zotero storage folder, and checks that attachment files exist before opening them. Nothing is copied or sent anywhere.
 
 ## Installation
 
@@ -36,17 +32,22 @@ In Obsidian, open **Settings → Community plugins → Browse**, search for **Zo
 
 ## Usage
 
-- **Cmd-click** any `@citekey` in a note. If the citation includes a page locator (`[@key, p. 5]` or `[@key, 5]`), the PDF opens at that page. The locator is read as the page number printed in the source, so front matter and journal pagination are accounted for, using (in order) your Zotero annotations on that page, the PDF's own page labels, the offset implied by your other annotations, and page numbers printed in headers and footers.
-- **Autocomplete:** type `@` and two characters to get matching citekeys, shown with author, year and title. **Tab** or **Enter** inserts the highlighted one.
-- If a citekey isn't in Zotero, or Zotero isn't running, a notice says so.
-- **Command palette** → "Zotero Cite Links: Open citation at cursor in Zotero" — opens the citekey nearest the cursor without clicking. Useful in source mode or when you'd rather use a hotkey.
-- **Command palette** → "Zotero Cite Links: Refresh Zotero library list" — re-reads the list of libraries to search (your library and groups) and says whether it's using the local API or Better BibTeX. Run after adding a new Zotero group.
+- **Open a citation:** Cmd-click a citekey. With a page locator (`[@key, p. 5]`, `[@key, 5]` or `[@key, p. xiv]`), the PDF opens at that page as printed in the source, even when the PDF numbers its pages differently (front matter, journal articles).
+- **Autocomplete:** type `@` and two characters to see matching citekeys with author, year and title. **Tab** or **Enter** inserts one.
+- **Command palette:**
+  - *Open citation at cursor in Zotero* — opens the citekey nearest the cursor, for use with a hotkey.
+  - *Refresh Zotero library list* — run after adding a Zotero group library.
 
 ## Settings
 
-- **Zotero port** — port of Zotero's local HTTP server (used by both the local API and Better BibTeX). Default `23119`.
-- **Citekey autocomplete** — on by default; turn off to stop the `@` suggestions.
-- **Click modifier** — choose between Cmd/Ctrl-click (default, doesn't interfere with normal editor text selection) or plain click.
+- **Zotero port** — default `23119`. Only change it if you've changed Zotero's.
+- **Citekey autocomplete** — on by default.
+- **Click modifier** — Cmd/Ctrl-click (default) or plain click.
+
+## Privacy
+
+- **Network:** the plugin talks only to Zotero on your own computer (`127.0.0.1`), through Zotero's local API and Better BibTeX. Nothing leaves your machine.
+- **Files outside your vault:** to find the right page, the plugin reads the cited PDF from your Zotero storage folder. It never changes or copies it.
 
 ## Acknowledgements
 
