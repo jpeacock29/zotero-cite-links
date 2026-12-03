@@ -11,9 +11,11 @@ Obsidian's citation-aware plugins (e.g. Pandoc Reference List) show a bibliograp
 ## Requirements
 
 - Obsidian 1.4.0+ (desktop only — uses Node `http` against localhost).
-- [Zotero](https://www.zotero.org/), running. Either:
-  - **Recommended:** Zotero 8 or later with its local API enabled — Zotero → Settings → Advanced → *Allow other applications on this computer to communicate with Zotero*. Citation keys are read from Zotero's own Citation Key field, and Zotero picks which attachment to open; or
-  - the [Better BibTeX](https://retorque.re/zotero-better-bibtex/) extension, used automatically when the local API is off or doesn't find the key.
+- [Zotero](https://www.zotero.org/), running, and at least one of:
+  - **Zotero's local API (recommended):** Zotero 8 or later, with Zotero → Settings → Advanced → *Allow other applications on this computer to communicate with Zotero* turned on. Citation keys are read from Zotero's own Citation Key field, and Zotero picks which attachment to open.
+  - **[Better BibTeX](https://retorque.re/zotero-better-bibtex/)**, used automatically when the local API is off or doesn't find a key.
+
+Better BibTeX is **optional** if the local API is on. Note that Zotero doesn't generate citation keys itself, so without Better BibTeX you'd fill in each item's Citation Key field by hand; most people use Better BibTeX to generate them, and then either setup works.
 
 This plugin communicates only with your local Zotero (its local API and Better BibTeX's JSON-RPC endpoint) over `127.0.0.1`, to resolve citation keys to their PDF attachments and page locators — no data leaves your machine, and it makes no other network requests.
 
@@ -37,7 +39,7 @@ In Obsidian, open **Settings → Community plugins → Browse**, search for **Zo
 - **Autocomplete:** type `@` and two characters to get matching citekeys, shown with author, year and title. **Tab** or **Enter** inserts the highlighted one.
 - If a citekey isn't in Zotero, or Zotero isn't running, a notice says so.
 - **Command palette** → "Zotero Cite Links: Open citation at cursor in Zotero" — opens the citekey nearest the cursor without clicking. Useful in source mode or when you'd rather use a hotkey.
-- **Command palette** → "Zotero Cite Links: Refresh Zotero library list" — re-queries Better BibTeX for the list of libraries to search (groups and your personal library). Run after adding a new Zotero group.
+- **Command palette** → "Zotero Cite Links: Refresh Zotero library list" — re-reads the list of libraries to search (your library and groups) and says whether it's using the local API or Better BibTeX. Run after adding a new Zotero group.
 
 ## Settings
 
