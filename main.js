@@ -36,11 +36,13 @@ const HTTP_TIMEOUT_MS = 2000;
 const PDF_READ_TIMEOUT_MS = 3000;
 const SUGGEST_DEBOUNCE_MS = 150;
 const SUGGEST_CACHE_SIZE = 100;
+const SUGGEST_CACHE_TTL_MS = 60000;
 const BBT_PATH = '/better-bibtex/json-rpc';
 
 const CITE_RX = /(?<![A-Za-z0-9_@.])@([A-Za-z][A-Za-z0-9_:.\-]*[A-Za-z0-9])/g;
-// Locator right after a citekey: ", p. 5", ", pp. 5", ", 5", or a roman numeral.
-const LOCATOR_RX = /^\s*,\s*(?:pp?\.\s*)?(\d+|[ivxlcdm]+)(?![\w:])/i;
+// Locator right after a citekey: ", p. 5", ", pp. 5", ", 5", or ", p. xiv".
+// Roman numerals need "p."/"pp." so prose like ", i.e." or ", civil" isn't a page.
+const LOCATOR_RX = /^\s*,\s*(?:(?:pp?\.\s*)?(\d+)|pp?\.\s*([ivxlcdm]+))(?![\w:])/i;
 const IGNORE_TOKENS = /code|math|templater|hashtag/;
 
 // Zotero item keys and group IDs, checked before going into URLs and API paths.
@@ -54,7 +56,7 @@ function isValidPort(n) {
 
 function extractLocator(text, after) {
   const m = text.slice(after, after + 80).match(LOCATOR_RX);
-  return m ? m[1] : null;
+  return m ? m[1] || m[2] : null;
 }
 
 // Every citekey in `text`: { key, start, end, page }.
@@ -272,11 +274,14 @@ function computePageParam(requestedPage, info = {}) {
 
 // What computePageParam needs from the PDF itself. `pdfjs` is the pdf.js module
 // (Obsidian's bundled copy via loadPdfJs, or pdfjs-dist in tests). Reads only.
-async function readPdfPageInfo(pdfjs, filePath, maxSamples = 12) {
+// `onTask` receives pdf.js's loading task so a caller can cancel it (destroy()).
+async function readPdfPageInfo(pdfjs, filePath, { maxSamples = 12, onTask } = {}) {
   const buf = await fs.promises.readFile(filePath);
   const data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   // isEvalSupported: false keeps pdf.js from compiling font code with eval.
-  const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
+  const task = pdfjs.getDocument({ data, isEvalSupported: false });
+  if (onTask) onTask(task);
+  const doc = await task.promise;
   try {
     const numPages = doc.numPages;
     let labels = null;
@@ -316,7 +321,9 @@ function withTimeout(promise, ms, fallback) {
 // (so email addresses don't trigger it) suggests matching citekeys.
 
 const SUGGEST_TRIGGER = /(?:^|[\s[(;,])@([A-Za-z0-9_:.\-]{2,})$/;
-const KEY_CHARS = /^[A-Za-z0-9_:.\-]*/;
+// Rest of a key after the cursor; like CITE_RX, it ends on a letter or digit so
+// trailing punctuation ("@Sla.") isn't swallowed.
+const KEY_TAIL = /^(?:[A-Za-z0-9_:.\-]*[A-Za-z0-9])?/;
 
 function suggestQuery(textBeforeCursor) {
   const m = String(textBeforeCursor).match(SUGGEST_TRIGGER);
@@ -399,8 +406,8 @@ class ZoteroClient {
   async refreshLibraries() {
     this.localLibs = null;
     this.suggestCache.clear();
-    const [local] = await Promise.all([this.localLibraries(), this.refreshBbtLibraries()]);
-    return { local: local.libs, bbt: this.bbtLibraryNames };
+    const [local, bbtOk] = await Promise.all([this.localLibraries(), this.refreshBbtLibraries()]);
+    return { local: local.libs, bbt: bbtOk ? this.bbtLibraryNames : null };
   }
 
   async resolve(citekey) {
@@ -413,21 +420,30 @@ class ZoteroClient {
   }
 
   async searchCitekeys(query) {
-    if (this.suggestCache.has(query)) return this.suggestCache.get(query);
+    const cached = this.suggestCache.get(query);
+    if (cached && Date.now() - cached.at < SUGGEST_CACHE_TTL_MS) return cached.ranked;
     let items = [];
     const local = await this.localLibraries();
     if (local.libs) {
-      const pages = await Promise.all(local.libs.map((lib) => this.localSearch(lib, query, false)));
-      items = pages.flat().map(fromLocalItem).filter((x) => x.citekey);
+      // Zotero 8 only matches Citation Key in qmode=everything (see localSearch).
+      for (const everything of [false, true]) {
+        const pages = await Promise.all(local.libs.map((lib) => this.localSearch(lib, query, everything)));
+        items = pages.flat().map(fromLocalItem).filter((x) => x.citekey);
+        if (items.length) break;
+      }
     }
     if (!items.length) {
       const res = await bbtRpc(this.port, 'item.search', [query]);
       if (Array.isArray(res)) items = res.map(fromCsl).filter((x) => x.citekey);
     }
     const ranked = rankSuggestions(query, items);
-    this.suggestCache.set(query, ranked);
-    if (this.suggestCache.size > SUGGEST_CACHE_SIZE) {
-      this.suggestCache.delete(this.suggestCache.keys().next().value);
+    // Don't cache empty results: Zotero may just not be running yet.
+    if (ranked.length) {
+      this.suggestCache.delete(query);
+      this.suggestCache.set(query, { at: Date.now(), ranked });
+      if (this.suggestCache.size > SUGGEST_CACHE_SIZE) {
+        this.suggestCache.delete(this.suggestCache.keys().next().value);
+      }
     }
     return ranked;
   }
@@ -496,11 +512,12 @@ class ZoteroClient {
 
   // -- Better BibTeX --
 
+  // True if Better BibTeX answered.
   async refreshBbtLibraries() {
     const groups = await bbtRpc(this.port, 'user.groups', []);
-    if (Array.isArray(groups) && groups.length) {
-      this.bbtLibraryNames = groups.map((g) => g.name).filter(Boolean);
-    }
+    if (!Array.isArray(groups)) return false;
+    if (groups.length) this.bbtLibraryNames = groups.map((g) => g.name).filter(Boolean);
+    return true;
   }
 
   async resolveViaBbt(citekey) {
@@ -563,7 +580,11 @@ class CitekeySuggest extends EditorSuggest {
     super(plugin.app);
     this.plugin = plugin;
     this.limit = 20;
-    this.pending = [];
+    this.pending = [];     // callers waiting for the next search
+    this.inflight = new Map(); // search number → callers it will answer
+    this.searchSeq = 0;
+    this.doneSeq = 0;
+    this.lastResults = [];
     this.timer = null;
     this.setInstructions([
       { command: '↹ or ↵', purpose: 'insert citekey' },
@@ -587,7 +608,7 @@ class CitekeySuggest extends EditorSuggest {
     const query = suggestQuery(line.slice(0, cursor.ch));
     if (!query) return null;
     // Replace the whole key even when the cursor is inside it.
-    const tail = line.slice(cursor.ch).match(KEY_CHARS)[0];
+    const tail = line.slice(cursor.ch).match(KEY_TAIL)[0];
     return {
       start: { line: cursor.line, ch: cursor.ch - query.length },
       end: { line: cursor.line, ch: cursor.ch + tail.length },
@@ -595,19 +616,33 @@ class CitekeySuggest extends EditorSuggest {
     };
   }
 
-  // Debounced: only the latest query hits Zotero; earlier callers get its results.
+  // Debounced: only the latest query hits Zotero, and every waiting caller gets
+  // the newest results, even if an older, slower search finishes last.
   getSuggestions(context) {
     clearTimeout(this.timer);
     return new Promise((resolve) => {
       this.pending.push(resolve);
-      this.timer = setTimeout(async () => {
-        const waiting = this.pending;
-        this.pending = [];
-        let results = [];
-        try { results = await this.plugin.client.searchCitekeys(context.query); } catch { /* none */ }
-        for (const r of waiting) r(results);
-      }, SUGGEST_DEBOUNCE_MS);
+      this.timer = setTimeout(() => this.runSearch(context.query), SUGGEST_DEBOUNCE_MS);
     });
+  }
+
+  async runSearch(query) {
+    const seq = ++this.searchSeq;
+    this.inflight.set(seq, this.pending);
+    this.pending = [];
+    let results = [];
+    try { results = await this.plugin.client.searchCitekeys(query); } catch { /* none */ }
+    if (seq < this.doneSeq) {
+      results = this.lastResults; // a newer search already answered
+    } else {
+      this.doneSeq = seq;
+      this.lastResults = results;
+    }
+    for (const [s, waiting] of this.inflight) {
+      if (s > seq) continue;
+      for (const resolve of waiting) resolve(results);
+      this.inflight.delete(s);
+    }
   }
 
   renderSuggestion(s, el) {
@@ -691,8 +726,9 @@ class ZoteroCiteLinks extends Plugin {
       name: 'Refresh Zotero library list',
       callback: async () => {
         const { local, bbt } = await this.client.refreshLibraries();
-        const source = local ? `local API (${local.length} libraries)` : `Better BibTeX (${bbt.join(', ')})`;
-        new Notice(`${NOTICE_PREFIX}searching via ${source}`);
+        if (local) this.notify(`searching via Zotero's local API (${local.length} libraries).`);
+        else if (bbt) this.notify(`searching via Better BibTeX (${bbt.join(', ')}).`);
+        else this.notify(this.unreachableMessage());
       },
     });
   }
@@ -738,21 +774,26 @@ class ZoteroCiteLinks extends Plugin {
     return pageParam ? `${resolved.url}?page=${pageParam}` : resolved.url;
   }
 
-  // Page info for a PDF on disk, cached per file and modification time; any
-  // failure or a slow read just means no extra info.
+  // Page info for a PDF on disk, cached per file and modification time
+  // (failures too, so a bad PDF isn't re-read on every click). A failed or
+  // slow read just means no extra info.
   async pdfPageInfo(filePath) {
+    let cacheKey = null;
+    this.pdfInfoCache = this.pdfInfoCache || new Map();
     try {
       const { mtimeMs } = await fs.promises.stat(filePath);
-      const cacheKey = `${filePath}|${mtimeMs}`;
-      this.pdfInfoCache = this.pdfInfoCache || new Map();
+      cacheKey = `${filePath}|${mtimeMs}`;
       if (!this.pdfInfoCache.has(cacheKey)) {
         const pdfjs = this.pdfjs || (this.pdfjs = await loadPdfJs());
-        const info = await withTimeout(readPdfPageInfo(pdfjs, filePath), PDF_READ_TIMEOUT_MS, null);
-        if (!info) return {};
-        this.pdfInfoCache.set(cacheKey, info);
+        let task = null;
+        const read = readPdfPageInfo(pdfjs, filePath, { onTask: (t) => { task = t; } });
+        const info = await withTimeout(read, PDF_READ_TIMEOUT_MS, null);
+        if (!info && task) task.destroy();
+        this.pdfInfoCache.set(cacheKey, info || {});
       }
       return this.pdfInfoCache.get(cacheKey);
     } catch {
+      if (cacheKey) this.pdfInfoCache.set(cacheKey, {});
       return {};
     }
   }
@@ -773,7 +814,7 @@ class ZoteroCiteLinks extends Plugin {
   maybeShowLocalApiHint() {
     if (this.settings.localApiHintShown) return;
     this.settings.localApiHintShown = true;
-    this.saveSettings();
+    this.saveSettings().catch(() => {});
     this.notify(
       "Zotero's local API is off, so Better BibTeX is used instead. For Zotero's own attachment "
       + 'choice, enable Zotero → Settings → Advanced → "Allow other applications on this computer '

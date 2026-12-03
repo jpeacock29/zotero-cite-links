@@ -106,3 +106,58 @@ test('editor suggest: rapid typing makes one search; every caller gets its resul
   assert.deepStrictEqual(calls, ['Slad']);
   for (const r of [a, b, c]) assert.deepStrictEqual(r, [{ citekey: 'Slad-result' }]);
 });
+
+test('Zotero not running yet: empty results are not cached', async () => {
+  let port = 1; // nothing listens on port 1
+  const c = new ZoteroClient(() => port);
+  assert.deepStrictEqual(await c.searchCitekeys('Slade'), []);
+  const z = await startFakeZotero({ libs: LIBS });
+  try {
+    port = z.port;
+    assert.deepStrictEqual((await c.searchCitekeys('Slade')).map((x) => x.citekey), ['Slade2018', 'ReSlade2019']);
+  } finally { z.close(); }
+});
+
+test('cached results expire', async () => {
+  const z = await startFakeZotero({ libs: LIBS });
+  try {
+    const c = new ZoteroClient(() => z.port);
+    c.suggestCache.set('Slade', { at: 0, ranked: [{ citekey: 'Stale' }] });
+    assert.deepStrictEqual((await c.searchCitekeys('Slade')).map((x) => x.citekey), ['Slade2018', 'ReSlade2019']);
+  } finally { z.close(); }
+});
+
+test('Zotero 8: suggestions for a key that matches no title or author', async () => {
+  const z = await startFakeZotero({ zoteroVersion: 8, libs: LIBS });
+  try {
+    // Both keys contain "slade20"; the prefix match ranks first.
+    const out = await new ZoteroClient(() => z.port).searchCitekeys('Slade20');
+    assert.deepStrictEqual(out.map((x) => x.citekey), ['Slade2018', 'ReSlade2019']);
+    assert.ok(z.log.some((l) => l.includes('qmode=everything')));
+  } finally { z.close(); }
+});
+
+test('editor suggest: punctuation after the cursor is kept', () => {
+  for (const [line, keep] of [['as noted by @Sla.', '.'], ['see @Sla: it', ': it']]) {
+    const { sg, editor } = suggestFor(line);
+    const at = line.indexOf('Sla') + 3;
+    const ctx = sg.onTrigger({ line: 0, ch: at }, editor);
+    assert.strictEqual(ctx.end.ch, at);
+    assert.strictEqual(line.slice(ctx.end.ch), keep);
+  }
+});
+
+test('editor suggest: a slow older search finishing last does not overwrite newer results', async () => {
+  let releaseA;
+  const { sg } = suggestFor('', (q) => (q === 'Sl'
+    ? new Promise((r) => { releaseA = () => r([{ citekey: 'old' }]); })
+    : Promise.resolve([{ citekey: 'new' }])));
+  const a = sg.getSuggestions({ query: 'Sl' });
+  await new Promise((r) => setTimeout(r, 200)); // A's search starts and hangs
+  const b = await sg.getSuggestions({ query: 'Sla' });
+  assert.deepStrictEqual(b, [{ citekey: 'new' }]);
+  assert.deepStrictEqual(await a, [{ citekey: 'new' }], 'the older caller was answered with the newer results');
+  releaseA();
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(sg.lastResults, [{ citekey: 'new' }]);
+});

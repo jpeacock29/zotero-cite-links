@@ -82,6 +82,10 @@ test('locators: p., pp., bare numbers and roman numerals', () => {
   assert.deepStrictEqual(pages('[@Book2001, pp. xiv]'), [['Book2001', 'xiv']]);
   assert.deepStrictEqual(pages('[@Book2001, ch. 3]'), [['Book2001', null]]);
   assert.deepStrictEqual(pages('mail me@example.com'), []);
+  // roman numerals only count after p./pp., so prose isn't read as a page
+  assert.deepStrictEqual(pages('@Smith2020, civil rights'), [['Smith2020', null]]);
+  assert.deepStrictEqual(pages('@Smith2020, i.e. later'), [['Smith2020', null]]);
+  assert.deepStrictEqual(pages('[@Book2001, p. ii]'), [['Book2001', 'ii']]);
 });
 
 test('withTimeout falls back when slow or failing', async () => {

@@ -44,6 +44,7 @@ test('not found: notice, nothing opened', async () => {
 
 test('unreachable: notice names the port only when it is not the default', async () => {
   reset();
+  // These tests assume nothing listens on port 1.
   await (await makePlugin(1)).openCitation('Gifford', null);
   assert.deepStrictEqual(opened, []);
   assert.match(notices[0], /couldn't reach Zotero on port 1 \(set in this plugin's settings\)/);
@@ -73,4 +74,17 @@ test('an unexpected error becomes a notice, not an unhandled rejection', async (
     assert.strictEqual(await p.openCitation('Gifford', null), null);
   } finally { console.error = orig; }
   assert.match(notices[0], /couldn't open @Gifford/);
+});
+
+test('a PDF that fails to read is remembered, not re-read on every click', async () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zcl-')), 'bad.pdf');
+  fs.writeFileSync(file, 'not a pdf');
+  const p = await makePlugin(1);
+  let reads = 0;
+  p.pdfjs = { getDocument: () => { reads++; return { promise: Promise.reject(new Error('bad PDF')), destroy() {} }; } };
+  assert.deepStrictEqual(await p.pdfPageInfo(file), {});
+  assert.deepStrictEqual(await p.pdfPageInfo(file), {});
+  assert.strictEqual(reads, 1);
+  fs.rmSync(path.dirname(file), { recursive: true });
 });
