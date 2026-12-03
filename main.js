@@ -76,6 +76,48 @@ function computePageParam(annotations, requestedPage) {
   return String(requestedPage);
 }
 
+// Better BibTeX's item.attachments returns only { open, path, annotations? }
+// per attachment, in Zotero's order, with no content type or date added. So
+// the main document is chosen by heuristic, in priority order:
+//   1. the file exists on this machine (`path` is null when it isn't, and an
+//      open-pdf link to it fails silently, so such attachments are skipped and
+//      the caller falls back to selecting the item; issue #2)
+//   2. the filename doesn't look like supplementary material
+//   3. it has annotations (likely the copy actually being read; annotations
+//      are also what page-locator correction relies on)
+//   4. it's a PDF (page locators only apply to PDFs)
+//   5. Zotero's original order
+const SUPP_RX = /supp(?:l|lement|lementary)?(?![a-z])|appendix|(?:^|[^a-z])(?:esm|mmc)\d*(?![a-z])/i;
+const SI_RX = /(?:^|[^A-Za-z])SI(?:[^A-Za-z]|$)/;
+
+function isSupplementary(path) {
+  const base = String(path).split(/[\\/]/).pop().replace(/\.[^.]*$/, '');
+  return SUPP_RX.test(base) || SI_RX.test(base);
+}
+
+function pickAttachment(attachments) {
+  if (!Array.isArray(attachments)) return null;
+  const ranked = attachments
+    .map((a, i) => ({ a, i }))
+    .filter(({ a }) => a && a.open && a.path)
+    .map(({ a, i }) => ({
+      a,
+      key: [
+        isSupplementary(a.path) ? 1 : 0,
+        Array.isArray(a.annotations) && a.annotations.length ? 0 : 1,
+        /\.pdf$/i.test(a.path) ? 0 : 1,
+        i,
+      ],
+    }));
+  ranked.sort((x, y) => {
+    for (let k = 0; k < x.key.length; k++) {
+      if (x.key[k] !== y.key[k]) return x.key[k] - y.key[k];
+    }
+    return 0;
+  });
+  return ranked.length ? ranked[0].a : null;
+}
+
 function extractLocator(text, after) {
   const tail = text.slice(after, after + 80);
   const m = tail.match(LOCATOR_RX);
@@ -123,7 +165,7 @@ function makeCmPlugin() {
   );
 }
 
-module.exports = class ZoteroCiteLinks extends Plugin {
+class ZoteroCiteLinks extends Plugin {
   libraryNames = ['My Library'];
 
   async onload() {
@@ -185,10 +227,8 @@ module.exports = class ZoteroCiteLinks extends Plugin {
   async findAttachment(citekey) {
     for (const lib of this.libraryNames) {
       const attachments = await bbtRpc(this.settings.zoteroPort, 'item.attachments', [citekey, lib]);
-      if (Array.isArray(attachments)) {
-        const withOpen = attachments.find((a) => a && a.open);
-        if (withOpen) return withOpen;
-      }
+      const best = pickAttachment(attachments);
+      if (best) return best;
     }
     return null;
   }
@@ -381,3 +421,7 @@ class ZCLSettingTab extends PluginSettingTab {
       );
   }
 }
+
+module.exports = ZoteroCiteLinks;
+// Exposed for tests; not part of the plugin API.
+module.exports._test = { pickAttachment, isSupplementary, computePageParam };
