@@ -325,6 +325,16 @@ const SUGGEST_TRIGGER = /(?:^|[\s[(;,])@([A-Za-z0-9_:.\-]{2,})$/;
 // trailing punctuation ("@Sla.") isn't swallowed.
 const KEY_TAIL = /^(?:[A-Za-z0-9_:.\-]*[A-Za-z0-9])?/;
 
+// Plain-text check for code: inside a fenced block (an odd number of ``` or ~~~
+// fences above) or an inline code span (an odd number of backticks before the
+// cursor on its line). Backup for when the editor's syntax tree isn't available.
+const FENCE_RX = /^\s*(```|~~~)/;
+function looksLikeCode(linesAbove, textBeforeCursor) {
+  const fences = linesAbove.filter((l) => FENCE_RX.test(l)).length;
+  const ticks = (String(textBeforeCursor).match(/`/g) || []).length;
+  return fences % 2 === 1 || ticks % 2 === 1;
+}
+
 function suggestQuery(textBeforeCursor) {
   const m = String(textBeforeCursor).match(SUGGEST_TRIGGER);
   return m ? m[1] : null;
@@ -606,7 +616,7 @@ class CitekeySuggest extends EditorSuggest {
     if (!this.plugin.settings.autocomplete) return null;
     const line = editor.getLine(cursor.line);
     const query = suggestQuery(line.slice(0, cursor.ch));
-    if (!query) return null;
+    if (!query || this.inCode(editor, cursor)) return null;
     // Replace the whole key even when the cursor is inside it.
     const tail = line.slice(cursor.ch).match(KEY_TAIL)[0];
     return {
@@ -614,6 +624,26 @@ class CitekeySuggest extends EditorSuggest {
       end: { line: cursor.line, ch: cursor.ch + tail.length },
       query,
     };
+  }
+
+  // No suggestions in code or math. Uses the editor's syntax tree, the same
+  // check that keeps citekeys in code from being underlined (`editor.cm` is
+  // Obsidian's CodeMirror view: undocumented but long stable), plus a
+  // plain-text check in case the tree isn't available.
+  inCode(editor, cursor) {
+    const view = editor.cm;
+    if (view && view.state && typeof syntaxTree === 'function') {
+      try {
+        const pos = editor.posToOffset(cursor);
+        for (let n = syntaxTree(view.state).resolveInner(pos, -1); n; n = n.parent) {
+          const cls = n.type.prop(tokenClassNodeProp) || '';
+          if (/code|math/.test(cls) || /code|math/i.test(n.name)) return true;
+        }
+      } catch { /* fall back to the text check */ }
+    }
+    const above = [];
+    for (let i = 0; i < cursor.line; i++) above.push(editor.getLine(i));
+    return looksLikeCode(above, editor.getLine(cursor.line).slice(0, cursor.ch));
   }
 
   // Debounced: only the latest query hits Zotero, and every waiting caller gets
@@ -971,6 +1001,6 @@ module.exports._test = {
   isSupplementary, pickAttachment,
   toPageAnnotations, annotationPage, offsetFromAnnotations, meaningfulLabels, offsetFromPageText,
   computePageParam, readPdfPageInfo, withTimeout,
-  suggestQuery, fromLocalItem, fromCsl, describeSuggestion, rankSuggestions,
+  suggestQuery, looksLikeCode, fromLocalItem, fromCsl, describeSuggestion, rankSuggestions,
   ZoteroClient, CitekeySuggest, SAFE_ZOTERO_URL,
 };

@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { T } = require('./_stub');
 const { startFakeZotero, localItem } = require('./_fake-zotero');
-const { suggestQuery, rankSuggestions, fromLocalItem, fromCsl, describeSuggestion, CitekeySuggest, ZoteroClient } = T;
+const { suggestQuery, looksLikeCode, rankSuggestions, fromLocalItem, fromCsl, describeSuggestion, CitekeySuggest, ZoteroClient } = T;
 
 test('trigger: @ plus 2+ characters after a boundary, not in emails', () => {
   assert.strictEqual(suggestQuery('as argued by @Sl'), 'Sl');
@@ -65,9 +65,13 @@ test('suggestions fall back to Better BibTeX when the local API is off or has no
   }
 });
 
-function suggestFor(line, searchCitekeys) {
+function suggestFor(line, searchCitekeys, linesAbove = []) {
   const plugin = { app: {}, settings: { autocomplete: true }, client: { searchCitekeys } };
-  const editor = { getLine: () => line, replaceRange: (text, from, to) => { editor.inserted = { text, from, to }; } };
+  const all = [...linesAbove, line];
+  const editor = {
+    getLine: (i = all.length - 1) => all[i],
+    replaceRange: (text, from, to) => { editor.inserted = { text, from, to }; },
+  };
   return { sg: new CitekeySuggest(plugin), editor, plugin };
 }
 
@@ -160,4 +164,19 @@ test('editor suggest: a slow older search finishing last does not overwrite newe
   releaseA();
   await new Promise((r) => setImmediate(r));
   assert.deepStrictEqual(sg.lastResults, [{ citekey: 'new' }]);
+});
+
+test('no suggestions in inline code or fenced code blocks', () => {
+  assert.ok(looksLikeCode([], 'see `[@Sla'));
+  assert.ok(!looksLikeCode([], 'see `code` then [@Sla'));
+  assert.ok(looksLikeCode(['text', '```js', 'x = 1'], '[@Sla'));
+  assert.ok(!looksLikeCode(['```', 'x', '```'], '[@Sla'));
+  assert.ok(looksLikeCode(['~~~'], '@Sla'));
+
+  const inSpan = suggestFor('see `[@Sla', null);
+  assert.strictEqual(inSpan.sg.onTrigger({ line: 0, ch: 10 }, inSpan.editor), null);
+  const inFence = suggestFor('[@Sla', null, ['```']);
+  assert.strictEqual(inFence.sg.onTrigger({ line: 1, ch: 5 }, inFence.editor), null);
+  const afterFence = suggestFor('[@Sla', null, ['```', 'code', '```']);
+  assert.strictEqual(afterFence.sg.onTrigger({ line: 3, ch: 5 }, afterFence.editor).query, 'Sla');
 });
