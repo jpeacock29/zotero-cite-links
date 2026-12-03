@@ -17,6 +17,8 @@ Obsidian's citation-aware plugins (e.g. Pandoc Reference List) show a bibliograp
 
 This plugin communicates only with your local Zotero (its local API and Better BibTeX's JSON-RPC endpoint) over `127.0.0.1`, to resolve citation keys to their PDF attachments and page locators — no data leaves your machine, and it makes no other network requests.
 
+**Files outside your vault:** to map a citation's printed page number to the right PDF page, the plugin reads (never writes) the cited PDF from your Zotero storage folder, and checks that attachment files exist before opening them. Nothing is copied or sent anywhere.
+
 ## Installation
 
 ### From the community plugin directory

@@ -1,28 +1,9 @@
 // Run with: node --test test/*.test.js
-const Module = require('module');
-const path = require('path');
-const http = require('http');
-const realLoad = Module._load;
-class FakeEditorSuggest {
-  constructor(app) {
-    this.app = app;
-    this.keys = {};
-    this.scope = { register: (mods, key, fn) => { this.keys[key] = fn; } };
-  }
-  setInstructions(i) { this.instructions = i; }
-  close() { this.closed = true; }
-}
-Module._load = function (request, ...rest) {
-  if (request === 'obsidian') {
-    return { Plugin: class {}, PluginSettingTab: class {}, EditorSuggest: FakeEditorSuggest, Platform: {}, Notice: class {} };
-  }
-  if (request.startsWith('@codemirror/')) return {};
-  return realLoad.call(this, request, ...rest);
-};
-const ZCL = require(path.join(__dirname, '..', 'main.js'));
-const { suggestQuery, rankSuggestions, fromLocalItem, fromCsl, describeSuggestion, CitekeySuggest } = ZCL._test;
 const test = require('node:test');
 const assert = require('node:assert');
+const { T } = require('./_stub');
+const { startFakeZotero, localItem } = require('./_fake-zotero');
+const { suggestQuery, rankSuggestions, fromLocalItem, fromCsl, describeSuggestion, CitekeySuggest, ZoteroClient } = T;
 
 test('trigger: @ plus 2+ characters after a boundary, not in emails', () => {
   assert.strictEqual(suggestQuery('as argued by @Sl'), 'Sl');
@@ -55,65 +36,46 @@ test('item shapes from the local API and Better BibTeX', () => {
   assert.strictEqual(describeSuggestion({ authors: ['A', 'B'], year: '', title: '' }), 'A & B');
 });
 
-function fakeZotero({ localApi }) {
-  return new Promise((resolve) => {
-    const srv = http.createServer((req, res) => {
-      const u = new URL(req.url, 'http://x');
-      const json = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
-      if (req.method === 'POST' && u.pathname === '/better-bibtex/json-rpc') {
-        return json(200, { jsonrpc: '2.0', id: 1, result: [
-          { citekey: 'Slade2018', title: 'If you build it', author: [{ family: 'Slade' }], issued: { 'date-parts': [[2018]] } },
-        ] });
-      }
-      if (!localApi) return json(403, 'Local API is not enabled');
-      if (u.pathname === '/api/users/0/groups') return json(200, [{ id: 7 }]);
-      if (u.pathname === '/api/users/0/items/top') return json(200, []);
-      if (u.pathname === '/api/groups/7/items/top') {
-        return json(200, [
-          { data: { citationKey: 'ReSlade2019', title: 'Other' } },
-          { data: { citationKey: 'Slade2018', title: 'If you build it', creators: [{ lastName: 'Slade' }], date: '2018' } },
-          { data: { title: 'No key' } },
-        ]);
-      }
-      json(404, 'No endpoint found');
-    });
-    srv.listen(0, '127.0.0.1', () => resolve(srv));
-  });
-}
+const LIBS = { 'users/0': [], 'groups/7': [
+  localItem('AAAAAAA1', 'ReSlade2019', { title: 'Other', lastName: 'Slade' }),
+  localItem('AAAAAAA2', 'Slade2018', { title: 'If you build it', lastName: 'Slade' }),
+  { key: 'AAAAAAA3', data: { title: 'No key, by Slade', creators: [{ lastName: 'Slade' }] }, links: {} },
+] };
+const BBT_SEARCH = [{ citekey: 'Slade2018', title: 'If you build it', author: [{ family: 'Slade' }], issued: { 'date-parts': [[2018]] } }];
 
-async function pluginOn(srv) {
-  const p = new ZCL();
-  p.settings = { zoteroPort: srv.address().port, modifier: 'mod', autocomplete: true };
-  return p;
-}
-
-test('suggestions from the local API, best match first', async () => {
-  const srv = await fakeZotero({ localApi: true });
+test('suggestions from the local API (all libraries at once), best match first, cached', async () => {
+  const z = await startFakeZotero({ libs: LIBS });
   try {
-    const out = await (await pluginOn(srv)).searchCitekeys('Slade');
+    const c = new ZoteroClient(() => z.port);
+    const out = await c.searchCitekeys('Slade');
     assert.deepStrictEqual(out.map((x) => x.citekey), ['Slade2018', 'ReSlade2019']);
-  } finally { srv.close(); }
+    const before = z.log.length;
+    await c.searchCitekeys('Slade');
+    assert.strictEqual(z.log.length, before, 'second identical query is served from cache');
+  } finally { z.close(); }
 });
 
-test('suggestions fall back to Better BibTeX when the local API is off', async () => {
-  const srv = await fakeZotero({ localApi: false });
-  try {
-    const out = await (await pluginOn(srv)).searchCitekeys('Slade');
-    assert.deepStrictEqual(out.map((x) => x.citekey), ['Slade2018']);
-  } finally { srv.close(); }
+test('suggestions fall back to Better BibTeX when the local API is off or has no keys', async () => {
+  for (const opts of [{ localApi: false }, { localApi: true, libs: { 'users/0': [] } }]) {
+    const z = await startFakeZotero({ ...opts, bbt: { search: BBT_SEARCH } });
+    try {
+      const out = await new ZoteroClient(() => z.port).searchCitekeys('Slade');
+      assert.deepStrictEqual(out.map((x) => x.citekey), ['Slade2018']);
+    } finally { z.close(); }
+  }
 });
 
-test('editor suggest: triggers, inserts the key, Tab accepts, setting turns it off', async () => {
-  const plugin = { app: {}, settings: { autocomplete: true } };
-  const sg = new CitekeySuggest(plugin);
+function suggestFor(line, searchCitekeys) {
+  const plugin = { app: {}, settings: { autocomplete: true }, client: { searchCitekeys } };
+  const editor = { getLine: () => line, replaceRange: (text, from, to) => { editor.inserted = { text, from, to }; } };
+  return { sg: new CitekeySuggest(plugin), editor, plugin };
+}
+
+test('editor suggest: inserts the key, Tab accepts, setting turns it off', () => {
   const line = 'As shown [@Sla';
-  const editor = {
-    getLine: () => line,
-    replaceRange: (text, from, to) => { editor.inserted = { text, from, to }; },
-  };
+  const { sg, editor, plugin } = suggestFor(line);
   const ctx = sg.onTrigger({ line: 0, ch: line.length }, editor);
   assert.deepStrictEqual(ctx, { start: { line: 0, ch: 11 }, end: { line: 0, ch: 14 }, query: 'Sla' });
-
   sg.context = { ...ctx, editor };
   sg.selectSuggestion({ citekey: 'Slade2018' });
   assert.deepStrictEqual(editor.inserted, { text: 'Slade2018', from: { line: 0, ch: 11 }, to: { line: 0, ch: 14 } });
@@ -125,4 +87,22 @@ test('editor suggest: triggers, inserts the key, Tab accepts, setting turns it o
 
   plugin.settings.autocomplete = false;
   assert.strictEqual(sg.onTrigger({ line: 0, ch: line.length }, editor), null);
+});
+
+test('editor suggest: accepting mid-key replaces the whole key', () => {
+  const line = 'see @Slde2018, p. 4';
+  const { sg, editor } = suggestFor(line);
+  const ctx = sg.onTrigger({ line: 0, ch: 7 }, editor); // cursor after "@Sl"
+  assert.deepStrictEqual(ctx, { start: { line: 0, ch: 5 }, end: { line: 0, ch: 13 }, query: 'Sl' });
+  sg.context = { ...ctx, editor };
+  sg.selectSuggestion({ citekey: 'Slade2018' });
+  assert.strictEqual(line.slice(0, 5) + editor.inserted.text + line.slice(13), 'see @Slade2018, p. 4');
+});
+
+test('editor suggest: rapid typing makes one search; every caller gets its results', async () => {
+  const calls = [];
+  const { sg } = suggestFor('', async (q) => { calls.push(q); return [{ citekey: `${q}-result` }]; });
+  const [a, b, c] = await Promise.all(['Sl', 'Sla', 'Slad'].map((query) => sg.getSuggestions({ query })));
+  assert.deepStrictEqual(calls, ['Slad']);
+  for (const r of [a, b, c]) assert.deepStrictEqual(r, [{ citekey: 'Slad-result' }]);
 });

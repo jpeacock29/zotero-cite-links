@@ -1,14 +1,6 @@
 // Run with: node --test test/*.test.js
-// Stubs the Obsidian/CodeMirror modules so main.js can be loaded outside Obsidian.
-const Module = require('module');
-const path = require('path');
-const realLoad = Module._load;
-Module._load = function (request, ...rest) {
-  if (request === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, EditorSuggest: class {}, Platform: {} };
-  if (request.startsWith('@codemirror/')) return {};
-  return realLoad.call(this, request, ...rest);
-};
-const { pickAttachment, isSupplementary } = require(path.join(__dirname, '..', 'main.js'))._test;
+const { T } = require('./_stub');
+const { pickAttachment, isSupplementary } = T;
 const test = require('node:test');
 const assert = require('node:assert');
 

@@ -1,5 +1,17 @@
 'use strict';
 
+// Zotero Cite Links — Cmd-click a Pandoc @citekey to open the cited PDF in
+// Zotero at the cited page; type @ to autocomplete citekeys.
+//
+// Layout of this file (Obsidian loads main.js only, so it's one file):
+//   1. Constants and citation parsing
+//   2. Localhost HTTP (Zotero's local API and Better BibTeX JSON-RPC)
+//   3. Attachment choice (Better BibTeX path)
+//   4. Page locators (printed page → PDF page)
+//   5. Autocomplete helpers
+//   6. ZoteroClient — all Zotero lookups; no Obsidian dependencies
+//   7. Obsidian UI: autocomplete, editor/reading-mode rendering, plugin, settings
+
 const {
   Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform, EditorSuggest, loadPdfJs,
 } = require('obsidian');
@@ -10,88 +22,157 @@ const http = require('http');
 const fs = require('fs');
 const { fileURLToPath } = require('url');
 
-const CITE_RX = /(?<![A-Za-z0-9_@.])@([A-Za-z][A-Za-z0-9_:.\-]*[A-Za-z0-9])/g;
-const LOCATOR_RX = /^\s*,\s*(?:pp?\.\s*)?(\d+)(?![\d:])/;
-const IGNORE_TOKENS = /code|math|templater|hashtag/;
-const BBT_PATH = '/better-bibtex/json-rpc';
-const RPC_TIMEOUT_MS = 2000;
+// --- 1. Constants and citation parsing ------------------------------------------
 
+const NOTICE_PREFIX = 'Zotero Cite Links: ';
 const DEFAULT_SETTINGS = {
   zoteroPort: 23119,
   modifier: 'mod',
   autocomplete: true,
+  localApiHintShown: false,
 };
 
-// Node `http` is used (not Obsidian's `requestUrl`) because Better BibTeX's
-// JSON-RPC endpoint closes the connection with ERR_EMPTY_RESPONSE when called
-// via Electron's `net` module — a known incompatibility with `requestUrl`.
-// This plugin is desktop-only, so Node modules are available.
-function bbtRpc(port, method, params) {
+const HTTP_TIMEOUT_MS = 2000;
+const PDF_READ_TIMEOUT_MS = 3000;
+const SUGGEST_DEBOUNCE_MS = 150;
+const SUGGEST_CACHE_SIZE = 100;
+const BBT_PATH = '/better-bibtex/json-rpc';
+
+const CITE_RX = /(?<![A-Za-z0-9_@.])@([A-Za-z][A-Za-z0-9_:.\-]*[A-Za-z0-9])/g;
+// Locator right after a citekey: ", p. 5", ", pp. 5", ", 5", or a roman numeral.
+const LOCATOR_RX = /^\s*,\s*(?:pp?\.\s*)?(\d+|[ivxlcdm]+)(?![\w:])/i;
+const IGNORE_TOKENS = /code|math|templater|hashtag/;
+
+// Zotero item keys and group IDs, checked before going into URLs and API paths.
+const ITEM_KEY_RX = /^[A-Z0-9]{8}$/;
+const GROUP_ID_RX = /^\d+$/;
+const SAFE_ZOTERO_URL = /^zotero:\/\/(open-pdf|select)\/(library|groups\/\d+)\/items\/[A-Z0-9]{8}(\?page=\d+)?$/;
+
+function isValidPort(n) {
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function extractLocator(text, after) {
+  const m = text.slice(after, after + 80).match(LOCATOR_RX);
+  return m ? m[1] : null;
+}
+
+// Every citekey in `text`: { key, start, end, page }.
+function* citations(text) {
+  for (const m of String(text).matchAll(CITE_RX)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    yield { key: m[1], start, end, page: extractLocator(text, end) };
+  }
+}
+
+// --- 2. Localhost HTTP ----------------------------------------------------------
+// Node `http` (not Obsidian's `requestUrl`): Better BibTeX closes connections
+// made through Electron's `net` module. Desktop-only, so Node is available.
+// Resolves { status, text, json }, or null when Zotero can't be reached; never
+// rejects (bad ports and paths make http.request throw synchronously).
+
+function httpRequest(port, { method = 'GET', path, body }) {
   return new Promise((resolve) => {
-    const body = JSON.stringify({ jsonrpc: '2.0', method, params, id: 1 });
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port,
-        path: BBT_PATH,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
-          Accept: 'application/json',
-        },
-        timeout: RPC_TIMEOUT_MS,
-      },
-      (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          try { resolve(JSON.parse(data).result); }
-          catch { resolve(null); }
-        });
+    try {
+      const headers = { Accept: 'application/json', 'Zotero-API-Version': '3' };
+      if (body != null) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = Buffer.byteLength(body);
       }
-    );
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.write(body);
-    req.end();
+      const req = http.request(
+        { hostname: '127.0.0.1', port, path, method, headers, timeout: HTTP_TIMEOUT_MS },
+        (res) => {
+          let text = '';
+          res.on('data', (chunk) => { text += chunk; });
+          res.on('end', () => {
+            let json = null;
+            try { json = JSON.parse(text); } catch { /* plain-text body */ }
+            resolve({ status: res.statusCode, text, json });
+          });
+          res.on('error', () => resolve(null));
+        }
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+      if (body != null) req.write(body);
+      req.end();
+    } catch {
+      resolve(null);
+    }
   });
 }
 
-// Zotero's own local API (Zotero 7+; must be enabled under Settings →
+// Zotero's local API (Zotero 7+; off unless the user enables Settings →
 // Advanced → "Allow other applications on this computer to communicate with
-// Zotero", otherwise it answers 403). Preferred over Better BibTeX because
-// item responses carry Zotero's own best attachment (`links.attachment`).
-// Resolves { status, json } or null when Zotero isn't reachable.
+// Zotero", answering 403 until then).
 function localApiGet(port, path) {
-  return new Promise((resolve) => {
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port,
-        path,
-        method: 'GET',
-        headers: { Accept: 'application/json', 'Zotero-API-Version': '3' },
-        timeout: RPC_TIMEOUT_MS,
-      },
-      (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          let json = null;
-          try { json = JSON.parse(data); } catch { /* plain-text body */ }
-          resolve({ status: res.statusCode, json, text: data });
-        });
-      }
-    );
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.end();
-  });
+  return httpRequest(port, { path });
 }
 
-// Local API annotation items → the shape computePageParam expects (the same
-// shape Better BibTeX returns). annotationPosition arrives as a JSON string.
+// Better BibTeX JSON-RPC: the `result`, or null on any failure.
+async function bbtRpc(port, method, params) {
+  const body = JSON.stringify({ jsonrpc: '2.0', method, params, id: 1 });
+  const r = await httpRequest(port, { method: 'POST', path: BBT_PATH, body });
+  return r && r.json && r.json.result !== undefined ? r.json.result : null;
+}
+
+// --- 3. Attachment choice (Better BibTeX path) ----------------------------------
+// BBT's item.attachments gives only { open, path, annotations? } per attachment,
+// in Zotero's order. The main document is chosen by, in priority order:
+//   1. the file exists on this machine (`path` is null if never downloaded;
+//      the caller also checks the disk), else the item is selected instead
+//   2. the filename doesn't look like supplementary material
+//   3. it has annotations (likely the copy being read)
+//   4. it's a PDF (page locators only apply to PDFs)
+//   5. Zotero's original order
+
+const SUPP_RX = /supp(?:l|lements?|lementary)?(?![a-z])|appendix|(?:^|[^a-z])(?:esm|mmc)\d*(?![a-z])/i;
+const SI_RX = /(?:^|[^A-Za-z])SI(?:[^A-Za-z]|$)/;
+
+function isSupplementary(path) {
+  const base = String(path).split(/[\\/]/).pop().replace(/\.[^.]*$/, '');
+  return SUPP_RX.test(base) || SI_RX.test(base);
+}
+
+function pickAttachment(attachments) {
+  if (!Array.isArray(attachments)) return null;
+  const ranked = attachments
+    .map((a, i) => ({ a, i }))
+    .filter(({ a }) => a && a.open && a.path)
+    .map(({ a, i }) => ({
+      a,
+      rank: [
+        isSupplementary(a.path) ? 1 : 0,
+        Array.isArray(a.annotations) && a.annotations.length ? 0 : 1,
+        /\.pdf$/i.test(a.path) ? 0 : 1,
+        i,
+      ],
+    }));
+  ranked.sort((x, y) => {
+    for (let k = 0; k < x.rank.length; k++) {
+      if (x.rank[k] !== y.rank[k]) return x.rank[k] - y.rank[k];
+    }
+    return 0;
+  });
+  return ranked.length ? ranked[0].a : null;
+}
+
+// --- 4. Page locators -----------------------------------------------------------
+// A locator is the page number printed in the source ("p. 85"), which often
+// differs from the PDF page. computePageParam maps it to a 1-based PDF page via:
+//   1. an annotation on a page with that label (exact, from Zotero)
+//   2. the PDF's own page labels (exact; ignored when they're just 1..N)
+//   3. the offset between label and PDF page implied by the annotations
+//   4. the offset implied by page numbers printed in headers/footers
+//   5. the locator as a plain PDF page number
+// and returns null (open without a page) when nothing lands in range.
+
+const NUMERIC = /^\d+$/;
+const PRINTED_NUM = /^[\s\-–—]*(\d{1,4})[\s\-–—]*$/;
+
+// Zotero annotation items (local API) → { annotationPageLabel, annotationPosition },
+// the shape Better BibTeX returns. annotationPosition arrives as a JSON string.
 function toPageAnnotations(children) {
   if (!Array.isArray(children)) return [];
   const out = [];
@@ -106,19 +187,6 @@ function toPageAnnotations(children) {
   }
   return out;
 }
-
-// --- Page locators -----------------------------------------------------------
-// A citation's locator is the page number printed in the source ("p. 85"),
-// which often differs from the PDF page (front matter, journal pagination).
-// computePageParam turns it into a 1-based PDF page using, in order:
-//   1. an annotation on a page with that label (exact, from Zotero)
-//   2. the PDF's own page labels (exact; ignored when they're just 1..N)
-//   3. the offset between label and PDF page implied by the annotations
-//   4. the offset implied by page numbers printed on the pages themselves
-//   5. the locator as a plain PDF page number
-// It returns null (open without a page) when none of these lands in range.
-
-const NUMERIC = /^\d+$/;
 
 function annotationPage(annotations, label) {
   for (const a of Array.isArray(annotations) ? annotations : []) {
@@ -141,7 +209,8 @@ function offsetFromAnnotations(annotations) {
     const off = Number(label) - (idx + 1);
     counts.set(off, (counts.get(off) || 0) + 1);
   }
-  let best = null; let bestN = 0;
+  let best = null;
+  let bestN = 0;
   for (const [off, n] of counts) if (n > bestN) { best = off; bestN = n; }
   return best;
 }
@@ -152,10 +221,9 @@ function meaningfulLabels(labels) {
   return labels.every((l, i) => String(l) === String(i + 1)) ? null : labels;
 }
 
-// samples: [{ pageNumber (1-based), height, items: [{ str, y }] }] from a few
-// pages. Page numbers sit in the header or footer as a lone number; vote on
-// the offset (printed - PDF page) they imply and accept a clear winner.
-const PRINTED_NUM = /^[\s\-–—]*(\d{1,4})[\s\-–—]*$/;
+// samples: [{ pageNumber (1-based), height, items: [{ str, y }] }]. A page
+// number is a lone number in the header or footer band; vote on the offset
+// (printed - PDF page) it implies and accept a clear winner.
 function offsetFromPageText(samples) {
   const votes = new Map();
   for (const s of Array.isArray(samples) ? samples : []) {
@@ -164,7 +232,7 @@ function offsetFromPageText(samples) {
       const m = String(it.str).match(PRINTED_NUM);
       if (!m || !s.height) continue;
       const rel = it.y / s.height;
-      if (rel > 0.12 && rel < 0.88) continue; // not in a header/footer band
+      if (rel > 0.12 && rel < 0.88) continue;
       const off = Number(m[1]) - s.pageNumber;
       if (seen.has(off)) continue;
       seen.add(off);
@@ -202,10 +270,12 @@ function computePageParam(requestedPage, info = {}) {
   return inRange(n) ? String(n) : null;
 }
 
-// Reads what computePageParam needs from the PDF itself. `pdfjs` is the
-// pdf.js module (Obsidian's bundled copy via loadPdfJs, or pdfjs-dist in tests).
+// What computePageParam needs from the PDF itself. `pdfjs` is the pdf.js module
+// (Obsidian's bundled copy via loadPdfJs, or pdfjs-dist in tests). Reads only.
 async function readPdfPageInfo(pdfjs, filePath, maxSamples = 12) {
-  const data = new Uint8Array(await fs.promises.readFile(filePath));
+  const buf = await fs.promises.readFile(filePath);
+  const data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  // isEvalSupported: false keeps pdf.js from compiling font code with eval.
   const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
   try {
     const numPages = doc.numPages;
@@ -235,52 +305,18 @@ async function readPdfPageInfo(pdfjs, filePath, maxSamples = 12) {
   }
 }
 
-// Better BibTeX's item.attachments returns only { open, path, annotations? }
-// per attachment, in Zotero's order, with no content type or date added. So
-// the main document is chosen by heuristic, in priority order:
-//   1. the file exists on this machine (`path` is null when it isn't, and an
-//      open-pdf link to it fails silently, so such attachments are skipped and
-//      the caller falls back to selecting the item; issue #2)
-//   2. the filename doesn't look like supplementary material
-//   3. it has annotations (likely the copy actually being read; annotations
-//      are also what page-locator correction relies on)
-//   4. it's a PDF (page locators only apply to PDFs)
-//   5. Zotero's original order
-const SUPP_RX = /supp(?:l|lements?|lementary)?(?![a-z])|appendix|(?:^|[^a-z])(?:esm|mmc)\d*(?![a-z])/i;
-const SI_RX = /(?:^|[^A-Za-z])SI(?:[^A-Za-z]|$)/;
-
-function isSupplementary(path) {
-  const base = String(path).split(/[\\/]/).pop().replace(/\.[^.]*$/, '');
-  return SUPP_RX.test(base) || SI_RX.test(base);
+function withTimeout(promise, ms, fallback) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); });
+  return Promise.race([promise.catch(() => fallback), timeout]).finally(() => clearTimeout(timer));
 }
 
-function pickAttachment(attachments) {
-  if (!Array.isArray(attachments)) return null;
-  const ranked = attachments
-    .map((a, i) => ({ a, i }))
-    .filter(({ a }) => a && a.open && a.path)
-    .map(({ a, i }) => ({
-      a,
-      key: [
-        isSupplementary(a.path) ? 1 : 0,
-        Array.isArray(a.annotations) && a.annotations.length ? 0 : 1,
-        /\.pdf$/i.test(a.path) ? 0 : 1,
-        i,
-      ],
-    }));
-  ranked.sort((x, y) => {
-    for (let k = 0; k < x.key.length; k++) {
-      if (x.key[k] !== y.key[k]) return x.key[k] - y.key[k];
-    }
-    return 0;
-  });
-  return ranked.length ? ranked[0].a : null;
-}
-
-// --- Citekey completion -------------------------------------------------------
+// --- 5. Autocomplete helpers ----------------------------------------------------
 // Typing @ plus two or more characters after a space, "[", "(", ";" or ","
 // (so email addresses don't trigger it) suggests matching citekeys.
+
 const SUGGEST_TRIGGER = /(?:^|[\s[(;,])@([A-Za-z0-9_:.\-]{2,})$/;
+const KEY_CHARS = /^[A-Za-z0-9_:.\-]*/;
 
 function suggestQuery(textBeforeCursor) {
   const m = String(textBeforeCursor).match(SUGGEST_TRIGGER);
@@ -316,7 +352,7 @@ function describeSuggestion(s) {
 }
 
 // Exact key, then keys starting with the query, then keys containing it, then
-// the rest (title/author matches), keeping the search order within each group.
+// the rest (title/author matches), keeping search order within each group.
 function rankSuggestions(query, items, limit = 20) {
   const q = String(query).toLowerCase();
   const seen = new Set();
@@ -334,11 +370,201 @@ function rankSuggestions(query, items, limit = 20) {
     .map((x) => x.s);
 }
 
+// --- 6. ZoteroClient ------------------------------------------------------------
+// All Zotero lookups. Prefers Zotero's local API (native Citation Key field,
+// Zotero's own best attachment), falls back to Better BibTeX. No Obsidian
+// dependencies: callers decide what to show the user.
+//
+// resolve(citekey) returns one of:
+//   { kind: 'open', url, annotations, filePath, isPdf, localApiDisabled }
+//   { kind: 'select', url, localApiDisabled }
+//   { kind: 'notFound', localApiDisabled }
+//   { kind: 'unreachable' }
+
+class ZoteroClient {
+  constructor(getPort) {
+    this.getPort = getPort;
+    this.localLibs = null; // [{ api: 'users/0' | 'groups/<id>', zotero: 'library' | 'groups/<id>' }]
+    this.bbtLibraryNames = ['My Library'];
+    this.suggestCache = new Map();
+  }
+
+  get port() { return this.getPort(); }
+
+  async ping() {
+    const r = await httpRequest(this.port, { path: '/connector/ping' });
+    return !!r && r.status === 200;
+  }
+
+  async refreshLibraries() {
+    this.localLibs = null;
+    this.suggestCache.clear();
+    const [local] = await Promise.all([this.localLibraries(), this.refreshBbtLibraries()]);
+    return { local: local.libs, bbt: this.bbtLibraryNames };
+  }
+
+  async resolve(citekey) {
+    if (!(await this.ping())) return { kind: 'unreachable' };
+    const local = await this.localLibraries();
+    const localApiDisabled = local.status === 'disabled';
+    const found = (local.libs && (await this.resolveViaLocalApi(citekey, local.libs)))
+      || (await this.resolveViaBbt(citekey));
+    return { ...(found || { kind: 'notFound' }), localApiDisabled };
+  }
+
+  async searchCitekeys(query) {
+    if (this.suggestCache.has(query)) return this.suggestCache.get(query);
+    let items = [];
+    const local = await this.localLibraries();
+    if (local.libs) {
+      const pages = await Promise.all(local.libs.map((lib) => this.localSearch(lib, query, false)));
+      items = pages.flat().map(fromLocalItem).filter((x) => x.citekey);
+    }
+    if (!items.length) {
+      const res = await bbtRpc(this.port, 'item.search', [query]);
+      if (Array.isArray(res)) items = res.map(fromCsl).filter((x) => x.citekey);
+    }
+    const ranked = rankSuggestions(query, items);
+    this.suggestCache.set(query, ranked);
+    if (this.suggestCache.size > SUGGEST_CACHE_SIZE) {
+      this.suggestCache.delete(this.suggestCache.keys().next().value);
+    }
+    return ranked;
+  }
+
+  // -- local API --
+
+  // { status: 'ok' | 'disabled' | 'unreachable', libs }
+  async localLibraries() {
+    if (this.localLibs) return { status: 'ok', libs: this.localLibs };
+    const r = await localApiGet(this.port, '/api/users/0/groups');
+    if (!r) return { status: 'unreachable', libs: null };
+    if (r.status !== 200) return { status: r.status === 403 ? 'disabled' : 'unreachable', libs: null };
+    const libs = [{ api: 'users/0', zotero: 'library' }];
+    for (const g of Array.isArray(r.json) ? r.json : []) {
+      const id = String((g && (g.id || (g.data && g.data.id))) || '');
+      if (GROUP_ID_RX.test(id)) libs.push({ api: `groups/${id}`, zotero: `groups/${id}` });
+    }
+    this.localLibs = libs;
+    return { status: 'ok', libs };
+  }
+
+  // Top-level items matching `query`. Zotero 9+ searches the Citation Key field
+  // in the default quick-search mode; Zotero 8 only in qmode=everything.
+  async localSearch(lib, query, everything) {
+    const mode = everything ? '&qmode=everything' : '';
+    const r = await localApiGet(
+      this.port,
+      `/api/${lib.api}/items/top?q=${encodeURIComponent(query)}${mode}&limit=50`
+    );
+    return r && r.status === 200 && Array.isArray(r.json) ? r.json : [];
+  }
+
+  async findLocalItem(citekey, libs) {
+    for (const everything of [false, true]) {
+      const results = await Promise.all(libs.map((lib) => this.localSearch(lib, citekey, everything)));
+      for (let i = 0; i < libs.length; i++) {
+        const item = results[i].find((it) => it && it.data && it.data.citationKey === citekey);
+        if (item && ITEM_KEY_RX.test(item.key)) return { lib: libs[i], item };
+      }
+    }
+    return null;
+  }
+
+  async resolveViaLocalApi(citekey, libs) {
+    const hit = await this.findLocalItem(citekey, libs);
+    if (!hit) return null;
+    const { lib, item } = hit;
+    const best = item.links && item.links.attachment;
+    const attKey = best ? String(best.href).split('/').pop() : '';
+    // attachmentSize is omitted when the file isn't on this machine (issue #2).
+    if (!best || best.attachmentSize == null || !ITEM_KEY_RX.test(attKey)) {
+      return { kind: 'select', url: `zotero://select/${lib.zotero}/items/${item.key}` };
+    }
+    const [children, fileUrl] = await Promise.all([
+      localApiGet(this.port, `/api/${lib.api}/items/${attKey}/children`),
+      localApiGet(this.port, `/api/${lib.api}/items/${attKey}/file/view/url`),
+    ]);
+    return {
+      kind: 'open',
+      url: `zotero://open-pdf/${lib.zotero}/items/${attKey}`,
+      annotations: children && children.status === 200 ? toPageAnnotations(children.json) : [],
+      filePath: fileUrlToPath(fileUrl),
+      isPdf: best.attachmentType === 'application/pdf',
+    };
+  }
+
+  // -- Better BibTeX --
+
+  async refreshBbtLibraries() {
+    const groups = await bbtRpc(this.port, 'user.groups', []);
+    if (Array.isArray(groups) && groups.length) {
+      this.bbtLibraryNames = groups.map((g) => g.name).filter(Boolean);
+    }
+  }
+
+  async resolveViaBbt(citekey) {
+    let att = await this.findBbtAttachment(citekey);
+    if (!att) {
+      await this.refreshBbtLibraries();
+      att = await this.findBbtAttachment(citekey);
+    }
+    if (att) {
+      return {
+        kind: 'open',
+        url: att.open,
+        annotations: att.annotations || [],
+        filePath: att.path,
+        isPdf: /\.pdf$/i.test(att.path),
+      };
+    }
+    const url = await this.findBbtSelectUrl(citekey);
+    return url ? { kind: 'select', url } : null;
+  }
+
+  async findBbtAttachment(citekey) {
+    for (const lib of this.bbtLibraryNames) {
+      const attachments = await bbtRpc(this.port, 'item.attachments', [citekey, lib]);
+      if (!Array.isArray(attachments)) continue;
+      // BBT gives `path: null` for never-downloaded files but may still give a
+      // path for one that has since gone missing, so check the disk too.
+      const onDisk = attachments.filter((a) => a && a.path && fs.existsSync(a.path));
+      const best = pickAttachment(onDisk);
+      if (best) return best;
+    }
+    return null;
+  }
+
+  async findBbtSelectUrl(citekey) {
+    for (const lib of this.bbtLibraryNames) {
+      const results = await bbtRpc(this.port, 'item.search', [citekey, lib]);
+      if (!Array.isArray(results) || results.length === 0) continue;
+      const r = results.find((x) => x && (x['citation-key'] || x.citekey) === citekey);
+      if (!r) continue;
+      const id = r.id || '';
+      const group = id.match(/groups\/(\d+)\/items\/([A-Z0-9]{8})$/);
+      if (group) return `zotero://select/groups/${group[1]}/items/${group[2]}`;
+      const user = id.match(/users\/\d+\/items\/([A-Z0-9]{8})$/);
+      if (user) return `zotero://select/library/items/${user[1]}`;
+    }
+    return null;
+  }
+}
+
+function fileUrlToPath(r) {
+  if (!r || r.status !== 200 || !/^file:/.test(r.text)) return null;
+  try { return fileURLToPath(r.text.trim()); } catch { return null; }
+}
+
+// --- 7. Obsidian UI -------------------------------------------------------------
+
 class CitekeySuggest extends EditorSuggest {
   constructor(plugin) {
     super(plugin.app);
     this.plugin = plugin;
     this.limit = 20;
+    this.pending = [];
+    this.timer = null;
     this.setInstructions([
       { command: '↹ or ↵', purpose: 'insert citekey' },
       { command: 'esc', purpose: 'dismiss' },
@@ -357,13 +583,31 @@ class CitekeySuggest extends EditorSuggest {
 
   onTrigger(cursor, editor) {
     if (!this.plugin.settings.autocomplete) return null;
-    const query = suggestQuery(editor.getLine(cursor.line).slice(0, cursor.ch));
+    const line = editor.getLine(cursor.line);
+    const query = suggestQuery(line.slice(0, cursor.ch));
     if (!query) return null;
-    return { start: { line: cursor.line, ch: cursor.ch - query.length }, end: cursor, query };
+    // Replace the whole key even when the cursor is inside it.
+    const tail = line.slice(cursor.ch).match(KEY_CHARS)[0];
+    return {
+      start: { line: cursor.line, ch: cursor.ch - query.length },
+      end: { line: cursor.line, ch: cursor.ch + tail.length },
+      query,
+    };
   }
 
+  // Debounced: only the latest query hits Zotero; earlier callers get its results.
   getSuggestions(context) {
-    return this.plugin.searchCitekeys(context.query);
+    clearTimeout(this.timer);
+    return new Promise((resolve) => {
+      this.pending.push(resolve);
+      this.timer = setTimeout(async () => {
+        const waiting = this.pending;
+        this.pending = [];
+        let results = [];
+        try { results = await this.plugin.client.searchCitekeys(context.query); } catch { /* none */ }
+        for (const r of waiting) r(results);
+      }, SUGGEST_DEBOUNCE_MS);
+    });
   }
 
   renderSuggestion(s, el) {
@@ -381,44 +625,29 @@ class CitekeySuggest extends EditorSuggest {
   }
 }
 
-function extractLocator(text, after) {
-  const tail = text.slice(after, after + 80);
-  const m = tail.match(LOCATOR_RX);
-  return m ? m[1] : null;
-}
-
 function makeCmPlugin() {
   const citeMark = (citekey, page) => Decoration.mark({
     class: 'zcl-cite',
-    attributes: page
-      ? { 'data-citekey': citekey, 'data-page': page }
-      : { 'data-citekey': citekey },
+    attributes: page ? { 'data-citekey': citekey, 'data-page': page } : { 'data-citekey': citekey },
   });
 
   return ViewPlugin.fromClass(
     class {
       constructor(view) { this.decorations = this.build(view); }
       update(update) {
-        if (update.docChanged || update.viewportChanged) {
-          this.decorations = this.build(update.view);
-        }
+        if (update.docChanged || update.viewportChanged) this.decorations = this.build(update.view);
       }
       build(view) {
         const b = new RangeSetBuilder();
         let tree;
         for (const { from, to } of view.visibleRanges) {
-          const slice = view.state.sliceDoc(from, to);
-          CITE_RX.lastIndex = 0;
-          let m;
-          while ((m = CITE_RX.exec(slice)) !== null) {
-            const start = from + m.index;
-            const end = start + m[0].length;
+          for (const c of citations(view.state.sliceDoc(from, to))) {
+            const start = from + c.start;
             if (!tree) tree = syntaxTree(view.state);
             const props = tree.resolveInner(start, 1).type.prop(tokenClassNodeProp);
             if (props && IGNORE_TOKENS.test(props)) continue;
-            const page = extractLocator(slice, m.index + m[0].length);
-            // Skip the leading '@' so only AuthorYYYY is decorated/underlined.
-            b.add(start + 1, end, citeMark(m[1], page));
+            // Skip the leading '@' so only AuthorYYYY is underlined.
+            b.add(start + 1, from + c.end, citeMark(c.key, c.page));
           }
         }
         return b.finish();
@@ -429,13 +658,11 @@ function makeCmPlugin() {
 }
 
 class ZoteroCiteLinks extends Plugin {
-  libraryNames = ['My Library'];
-
   async onload() {
     await this.loadSettings();
+    this.client = new ZoteroClient(() => this.settings.zoteroPort);
     this.addSettingTab(new ZCLSettingTab(this.app, this));
-
-    this.refreshLibraries();
+    this.client.refreshLibraries();
 
     this.registerMarkdownPostProcessor((el) => this.processReadingMode(el));
     this.registerEditorExtension([makeCmPlugin()]);
@@ -463,10 +690,9 @@ class ZoteroCiteLinks extends Plugin {
       id: 'refresh-libraries',
       name: 'Refresh Zotero library list',
       callback: async () => {
-        this.localLibs = null;
-        await this.localLibraries();
-        await this.refreshLibraries();
-        new Notice(`zotero-cite-links: searching ${this.libraryNames.join(', ')}`);
+        const { local, bbt } = await this.client.refreshLibraries();
+        const source = local ? `local API (${local.length} libraries)` : `Better BibTeX (${bbt.join(', ')})`;
+        new Notice(`${NOTICE_PREFIX}searching via ${source}`);
       },
     });
   }
@@ -477,145 +703,43 @@ class ZoteroCiteLinks extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    if (!isValidPort(this.settings.zoteroPort)) this.settings.zoteroPort = DEFAULT_SETTINGS.zoteroPort;
   }
 
   async saveSettings() {
     await this.saveData(this.settings);
   }
 
-  async refreshLibraries() {
-    const groups = await bbtRpc(this.settings.zoteroPort, 'user.groups', []);
-    if (Array.isArray(groups) && groups.length) {
-      this.libraryNames = groups.map((g) => g.name).filter(Boolean);
+  // Resolves the citation and opens it in Zotero, or explains why it can't.
+  async openCitation(citekey, page) {
+    if (!citekey) return null;
+    try {
+      const r = await this.client.resolve(citekey);
+      if (r.localApiDisabled) this.maybeShowLocalApiHint();
+      if (r.kind === 'unreachable') return this.notify(this.unreachableMessage());
+      if (r.kind === 'notFound') return this.notify(`citation key @${citekey} not found in Zotero.`);
+      const url = r.kind === 'open' ? await this.withPage(r, page) : r.url;
+      if (!SAFE_ZOTERO_URL.test(url)) return this.notify(`unexpected link from Zotero for @${citekey}.`);
+      window.open(url);
+      return url;
+    } catch (err) {
+      console.error('Zotero Cite Links:', err);
+      return this.notify(`couldn't open @${citekey} (see the developer console).`);
     }
   }
 
-  async findAttachment(citekey) {
-    for (const lib of this.libraryNames) {
-      const attachments = await bbtRpc(this.settings.zoteroPort, 'item.attachments', [citekey, lib]);
-      // BBT reports `path: null` for files never downloaded, but may still give
-      // a path for a file that has since gone missing, so check the disk too.
-      const onDisk = Array.isArray(attachments)
-        ? attachments.filter((a) => a && a.path && fs.existsSync(a.path))
-        : attachments;
-      const best = pickAttachment(onDisk);
-      if (best) return best;
+  async withPage(resolved, page) {
+    if (!page) return resolved.url;
+    const info = { annotations: resolved.annotations };
+    if (!annotationPage(resolved.annotations, page) && resolved.isPdf && resolved.filePath) {
+      Object.assign(info, await this.pdfPageInfo(resolved.filePath));
     }
-    return null;
+    const pageParam = computePageParam(page, info);
+    return pageParam ? `${resolved.url}?page=${pageParam}` : resolved.url;
   }
 
-  async findSelectUrl(citekey) {
-    for (const lib of this.libraryNames) {
-      const results = await bbtRpc(this.settings.zoteroPort, 'item.search', [citekey, lib]);
-      if (!Array.isArray(results) || results.length === 0) continue;
-      const exact = results.find((r) => (r && (r['citation-key'] || r.citekey)) === citekey);
-      const r = exact || results[0];
-      const id = (r && r.id) || '';
-      const groupMatch = id.match(/groups\/(\d+)\/items\/([A-Z0-9]+)/);
-      if (groupMatch) return `zotero://select/groups/${groupMatch[1]}/items/${groupMatch[2]}`;
-      const userMatch = id.match(/users\/\d+\/items\/([A-Z0-9]+)/);
-      if (userMatch) return `zotero://select/library/items/${userMatch[1]}`;
-    }
-    return null;
-  }
-
-  // Library list for the local API: [{ api: 'users/0' | 'groups/<id>',
-  // zotero: 'library' | 'groups/<id>' }], or null if the API is unavailable.
-  async localLibraries() {
-    if (this.localLibs) return this.localLibs;
-    const port = this.settings.zoteroPort;
-    const r = await localApiGet(port, '/api/users/0/groups');
-    if (!r || r.status !== 200) {
-      if (r && r.status === 403 && !this.localApiHintShown) {
-        this.localApiHintShown = true;
-        new Notice(
-          'Zotero Cite Links: Zotero\'s local API is off, so Better BibTeX is used instead. ' +
-          'For better attachment choice, enable Zotero → Settings → Advanced → ' +
-          '"Allow other applications on this computer to communicate with Zotero".',
-          15000
-        );
-      }
-      return null;
-    }
-    const libs = [{ api: 'users/0', zotero: 'library' }];
-    for (const g of Array.isArray(r.json) ? r.json : []) {
-      const id = g && (g.id || (g.data && g.data.id));
-      if (id) libs.push({ api: `groups/${id}`, zotero: `groups/${id}` });
-    }
-    this.localLibs = libs;
-    return libs;
-  }
-
-  // Citekey suggestions: Zotero's local API, else Better BibTeX's search.
-  async searchCitekeys(query) {
-    let items = [];
-    const libs = await this.localLibraries();
-    if (libs) {
-      for (const lib of libs) {
-        const r = await localApiGet(
-          this.settings.zoteroPort,
-          `/api/${lib.api}/items/top?q=${encodeURIComponent(query)}&limit=25`
-        );
-        if (r && r.status === 200 && Array.isArray(r.json)) {
-          items.push(...r.json.map(fromLocalItem).filter((x) => x.citekey));
-        }
-      }
-    }
-    if (!items.length) {
-      const res = await bbtRpc(this.settings.zoteroPort, 'item.search', [query]);
-      if (Array.isArray(res)) items = res.map(fromCsl).filter((x) => x.citekey);
-    }
-    return rankSuggestions(query, items);
-  }
-
-  // Returns { openUrl, annotations } or null to fall back to Better BibTeX.
-  async resolveViaLocalApi(citekey) {
-    const libs = await this.localLibraries();
-    if (!libs) return null;
-    const port = this.settings.zoteroPort;
-    for (const lib of libs) {
-      const r = await localApiGet(
-        port,
-        `/api/${lib.api}/items/top?q=${encodeURIComponent(citekey)}&limit=50`
-      );
-      if (!r || r.status !== 200 || !Array.isArray(r.json)) continue;
-      const item = r.json.find((it) => it && it.data && it.data.citationKey === citekey);
-      if (!item) continue;
-      const best = item.links && item.links.attachment;
-      // attachmentSize is omitted when the file isn't on this machine (issue #2):
-      // select the item rather than open a file that isn't there.
-      if (!best || best.attachmentSize == null) {
-        return { openUrl: `zotero://select/${lib.zotero}/items/${item.key}`, annotations: null };
-      }
-      const attKey = String(best.href).split('/').pop();
-      const kids = await localApiGet(port, `/api/${lib.api}/items/${attKey}/children`);
-      const annotations = kids && kids.status === 200 ? toPageAnnotations(kids.json) : [];
-      let filePath = null;
-      const u = await localApiGet(port, `/api/${lib.api}/items/${attKey}/file/view/url`);
-      if (u && u.status === 200 && /^file:/.test(u.text)) {
-        try { filePath = fileURLToPath(u.text.trim()); } catch { /* leave null */ }
-      }
-      return { openUrl: `zotero://open-pdf/${lib.zotero}/items/${attKey}`, annotations, filePath };
-    }
-    return null;
-  }
-
-  async resolveOpenUrl(citekey) {
-    const viaLocal = await this.resolveViaLocalApi(citekey);
-    if (viaLocal) return viaLocal;
-    let attachment = await this.findAttachment(citekey);
-    if (!attachment) {
-      await this.refreshLibraries();
-      attachment = await this.findAttachment(citekey);
-    }
-    if (attachment) {
-      return { openUrl: attachment.open, annotations: attachment.annotations || [], filePath: attachment.path };
-    }
-    const selectUrl = await this.findSelectUrl(citekey);
-    return selectUrl ? { openUrl: selectUrl, annotations: null } : null;
-  }
-
-  // Cached per file and modification time; any failure just means no extra info.
+  // Page info for a PDF on disk, cached per file and modification time; any
+  // failure or a slow read just means no extra info.
   async pdfPageInfo(filePath) {
     try {
       const { mtimeMs } = await fs.promises.stat(filePath);
@@ -623,7 +747,9 @@ class ZoteroCiteLinks extends Plugin {
       this.pdfInfoCache = this.pdfInfoCache || new Map();
       if (!this.pdfInfoCache.has(cacheKey)) {
         const pdfjs = this.pdfjs || (this.pdfjs = await loadPdfJs());
-        this.pdfInfoCache.set(cacheKey, await readPdfPageInfo(pdfjs, filePath));
+        const info = await withTimeout(readPdfPageInfo(pdfjs, filePath), PDF_READ_TIMEOUT_MS, null);
+        if (!info) return {};
+        this.pdfInfoCache.set(cacheKey, info);
       }
       return this.pdfInfoCache.get(cacheKey);
     } catch {
@@ -631,38 +757,34 @@ class ZoteroCiteLinks extends Plugin {
     }
   }
 
-  async openCitation(citekey, page) {
-    if (!citekey) return;
-    const resolved = await this.resolveOpenUrl(citekey);
-    if (!resolved) {
-      // Zotero answers /connector/ping whenever it's running, add-ons or not.
-      const port = this.settings.zoteroPort;
-      const ping = await localApiGet(port, '/connector/ping');
-      new Notice(
-        ping && ping.status === 200
-          ? `Zotero Cite Links: citation key @${citekey} not found in Zotero.`
-          : port === DEFAULT_SETTINGS.zoteroPort
-            ? "Zotero Cite Links: couldn't reach Zotero. Is it running?"
-            : `Zotero Cite Links: couldn't reach Zotero on port ${port} (set in this plugin's settings). Is it running?`
-      );
-      return null;
-    }
-    const { openUrl, annotations, filePath } = resolved;
-    let finalUrl = openUrl;
-    if (openUrl.includes('open-pdf') && page) {
-      const info = { annotations };
-      if (!annotationPage(annotations, page) && filePath && /\.pdf$/i.test(filePath)) {
-        Object.assign(info, await this.pdfPageInfo(filePath));
-      }
-      const pageParam = computePageParam(page, info);
-      if (pageParam) finalUrl = `${openUrl}?page=${pageParam}`;
-    }
-    window.open(finalUrl);
-    return finalUrl;
+  unreachableMessage() {
+    const port = this.settings.zoteroPort;
+    return port === DEFAULT_SETTINGS.zoteroPort
+      ? "couldn't reach Zotero. Is it running?"
+      : `couldn't reach Zotero on port ${port} (set in this plugin's settings). Is it running?`;
+  }
+
+  notify(message, timeout) {
+    new Notice(NOTICE_PREFIX + message, timeout);
+    return null;
+  }
+
+  // Shown once ever, and only when opening a citation (not while typing).
+  maybeShowLocalApiHint() {
+    if (this.settings.localApiHintShown) return;
+    this.settings.localApiHintShown = true;
+    this.saveSettings();
+    this.notify(
+      "Zotero's local API is off, so Better BibTeX is used instead. For Zotero's own attachment "
+      + 'choice, enable Zotero → Settings → Advanced → "Allow other applications on this computer '
+      + 'to communicate with Zotero". (This tip won\'t show again.)',
+      15000
+    );
   }
 
   processReadingMode(rootEl) {
-    const walker = rootEl.doc.createNodeIterator(rootEl, NodeFilter.SHOW_TEXT);
+    const doc = rootEl.doc || document;
+    const walker = doc.createNodeIterator(rootEl, NodeFilter.SHOW_TEXT);
     const toReplace = [];
     let node;
     while ((node = walker.nextNode())) {
@@ -671,35 +793,26 @@ class ZoteroCiteLinks extends Plugin {
       const tag = parent.tagName;
       if (tag === 'CODE' || tag === 'PRE' || tag === 'A') continue;
       const text = node.nodeValue;
-      if (!text || text.indexOf('@') < 0) continue;
-      CITE_RX.lastIndex = 0;
-      if (!CITE_RX.test(text)) continue;
-      toReplace.push(node);
+      if (text && text.includes('@') && !citations(text).next().done) toReplace.push(node);
     }
-    for (const node of toReplace) {
-      const text = node.nodeValue;
-      const frag = document.createDocumentFragment();
+    for (const textNode of toReplace) {
+      const text = textNode.nodeValue;
+      const frag = doc.createDocumentFragment();
       let last = 0;
-      CITE_RX.lastIndex = 0;
-      let m;
-      while ((m = CITE_RX.exec(text)) !== null) {
-        const start = m.index;
-        const end = start + m[0].length;
-        if (start > last) frag.appendChild(document.createTextNode(text.slice(last, start)));
-        const page = extractLocator(text, end);
-        // Keep the '@' outside the styled/clickable span so only AuthorYYYY
-        // gets the underline.
-        frag.appendChild(document.createTextNode('@'));
-        const span = document.createElement('span');
+      for (const c of citations(text)) {
+        if (c.start > last) frag.appendChild(doc.createTextNode(text.slice(last, c.start)));
+        // Keep the '@' outside the span so only AuthorYYYY is underlined.
+        frag.appendChild(doc.createTextNode('@'));
+        const span = doc.createElement('span');
         span.className = 'zcl-cite';
-        span.dataset.citekey = m[1];
-        if (page) span.dataset.page = page;
-        span.textContent = m[1];
+        span.dataset.citekey = c.key;
+        if (c.page) span.dataset.page = c.page;
+        span.textContent = c.key;
         frag.appendChild(span);
-        last = end;
+        last = c.end;
       }
-      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
-      node.parentNode.replaceChild(frag, node);
+      if (last < text.length) frag.appendChild(doc.createTextNode(text.slice(last)));
+      textNode.parentNode.replaceChild(frag, textNode);
     }
   }
 
@@ -722,21 +835,17 @@ class ZoteroCiteLinks extends Plugin {
     const el = target.closest('.zcl-cite[data-citekey]');
     if (!el) return null;
     const key = el.getAttribute('data-citekey');
-    const page = el.getAttribute('data-page') || null;
-    return key ? { key, page } : null;
+    return key ? { key, page: el.getAttribute('data-page') || null } : null;
   }
 
   onMouseDown = (evt) => {
-    if (evt.button !== 0) return;
-    if (!this.isOpenModifier(evt)) return;
-    if (!this.hitFromTarget(evt.target)) return;
+    if (evt.button !== 0 || !this.isOpenModifier(evt) || !this.hitFromTarget(evt.target)) return;
     evt.preventDefault();
     evt.stopPropagation();
   };
 
   onClick = (evt) => {
-    if (evt.button !== 0) return;
-    if (!this.isOpenModifier(evt)) return;
+    if (evt.button !== 0 || !this.isOpenModifier(evt)) return;
     const hit = this.hitFromTarget(evt.target);
     if (!hit) return;
     evt.preventDefault();
@@ -747,26 +856,17 @@ class ZoteroCiteLinks extends Plugin {
   openAtCursor(view) {
     const editor = view.editor;
     const cursor = editor.getCursor();
-    const line = editor.getLine(cursor.line);
-    CITE_RX.lastIndex = 0;
-    let m;
     let chosen = null;
-    while ((m = CITE_RX.exec(line)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      if (cursor.ch >= start && cursor.ch <= end + 80) {
-        chosen = { key: m[1], end };
-        if (cursor.ch <= end) break;
+    for (const c of citations(editor.getLine(cursor.line))) {
+      if (cursor.ch >= c.start && cursor.ch <= c.end + 80) {
+        chosen = c;
+        if (cursor.ch <= c.end) break;
       }
     }
-    if (!chosen) {
-      new Notice('No @citekey near cursor.');
-      return;
-    }
-    const page = extractLocator(line, chosen.end);
-    this.openCitation(chosen.key, page);
+    if (!chosen) return this.notify('no @citekey near the cursor.');
+    return this.openCitation(chosen.key, chosen.page);
   }
-};
+}
 
 class ZCLSettingTab extends PluginSettingTab {
   constructor(app, plugin) {
@@ -787,10 +887,10 @@ class ZCLSettingTab extends PluginSettingTab {
           .setValue(String(this.plugin.settings.zoteroPort))
           .onChange(async (v) => {
             const n = Number(v);
-            if (Number.isFinite(n) && n > 0) {
-              this.plugin.settings.zoteroPort = n;
-              await this.plugin.saveSettings();
-            }
+            if (!isValidPort(n)) return;
+            this.plugin.settings.zoteroPort = n;
+            await this.plugin.saveSettings();
+            this.plugin.client.refreshLibraries();
           })
       );
 
@@ -823,7 +923,10 @@ class ZCLSettingTab extends PluginSettingTab {
 module.exports = ZoteroCiteLinks;
 // Exposed for tests; not part of the plugin API.
 module.exports._test = {
-  pickAttachment, isSupplementary, computePageParam, toPageAnnotations,
-  offsetFromAnnotations, offsetFromPageText, meaningfulLabels, readPdfPageInfo,
-  suggestQuery, rankSuggestions, fromLocalItem, fromCsl, describeSuggestion, CitekeySuggest,
+  isValidPort, citations, extractLocator, httpRequest, bbtRpc,
+  isSupplementary, pickAttachment,
+  toPageAnnotations, annotationPage, offsetFromAnnotations, meaningfulLabels, offsetFromPageText,
+  computePageParam, readPdfPageInfo, withTimeout,
+  suggestQuery, fromLocalItem, fromCsl, describeSuggestion, rankSuggestions,
+  ZoteroClient, CitekeySuggest, SAFE_ZOTERO_URL,
 };

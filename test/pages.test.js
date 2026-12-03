@@ -1,20 +1,15 @@
 // Run with: node --test test/*.test.js
 // The PDF tests need pdfjs-dist@4 and pdf-lib; point ZCL_DEVDEPS at a folder
 // whose node_modules has them (they're skipped otherwise).
-const Module = require('module');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
-const realLoad = Module._load;
-Module._load = function (request, ...rest) {
-  if (request === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, EditorSuggest: class {}, Platform: {}, Notice: class {} };
-  if (request.startsWith('@codemirror/')) return {};
-  return realLoad.call(this, request, ...rest);
-};
+const { T } = require('./_stub');
 const {
   computePageParam, offsetFromAnnotations, offsetFromPageText, meaningfulLabels, readPdfPageInfo,
-} = require(path.join(__dirname, '..', 'main.js'))._test;
+  citations, withTimeout,
+} = T;
 const test = require('node:test');
 const assert = require('node:assert');
 
@@ -74,6 +69,25 @@ test('trivial 1..N page labels are ignored', () => {
   assert.strictEqual(meaningfulLabels(['1', '2', '3']), null);
   // so the annotation offset still applies
   assert.strictEqual(computePageParam('433', { labels: ['1', '2', '3', '4', '5', '6'], annotations: [ann('431', 3)] }), '6');
+});
+
+test('4c. page numbers in the header band count too', () => {
+  const samples = [1, 2, 3, 4, 5, 6].map((p) => ({ pageNumber: p, height: 792, items: [{ str: String(100 + p), y: 760 }] }));
+  assert.strictEqual(offsetFromPageText(samples), 100);
+});
+
+test('locators: p., pp., bare numbers and roman numerals', () => {
+  const pages = (text) => [...citations(text)].map((c) => [c.key, c.page]);
+  assert.deepStrictEqual(pages('[@Gifford, p. 93; @Slade2018, 431]'), [['Gifford', '93'], ['Slade2018', '431']]);
+  assert.deepStrictEqual(pages('[@Book2001, pp. xiv]'), [['Book2001', 'xiv']]);
+  assert.deepStrictEqual(pages('[@Book2001, ch. 3]'), [['Book2001', null]]);
+  assert.deepStrictEqual(pages('mail me@example.com'), []);
+});
+
+test('withTimeout falls back when slow or failing', async () => {
+  assert.strictEqual(await withTimeout(new Promise(() => {}), 20, 'fallback'), 'fallback');
+  assert.strictEqual(await withTimeout(Promise.reject(new Error('x')), 20, 'fallback'), 'fallback');
+  assert.strictEqual(await withTimeout(Promise.resolve('ok'), 20, 'fallback'), 'ok');
 });
 
 // --- Real PDFs, read with pdf.js ---------------------------------------------
