@@ -87,7 +87,7 @@ function computePageParam(annotations, requestedPage) {
 //      are also what page-locator correction relies on)
 //   4. it's a PDF (page locators only apply to PDFs)
 //   5. Zotero's original order
-const SUPP_RX = /supp(?:l|lement|lementary)?(?![a-z])|appendix|(?:^|[^a-z])(?:esm|mmc)\d*(?![a-z])/i;
+const SUPP_RX = /supp(?:l|lements?|lementary)?(?![a-z])|appendix|(?:^|[^a-z])(?:esm|mmc)\d*(?![a-z])/i;
 const SI_RX = /(?:^|[^A-Za-z])SI(?:[^A-Za-z]|$)/;
 
 function isSupplementary(path) {

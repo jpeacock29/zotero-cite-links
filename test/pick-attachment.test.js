@@ -60,7 +60,8 @@ test('Windows paths work', () => {
 
 test('supplementary filename patterns', () => {
   for (const f of ['Supplementary Information.pdf', 'smith_suppl.pdf', 'SI.pdf', 'Smith 2020 SI.pdf',
-    'mmc1.pdf', '41586_2020_ESM.pdf', 'Appendix A.pdf', 'supp.pdf']) {
+    'mmc1.pdf', '41586_2020_ESM.pdf', 'Appendix A.pdf', 'supp.pdf',
+    'Supplements_Estimating_the_effect_of_introducing_modern_plant_based_analogs_in_restaurants.pdf']) {
     assert.ok(isSupplementary('/z/' + f), f);
   }
   for (const f of ['Smith 2020 - Suppression of appetite.pdf', 'Support for cage-free.pdf',
