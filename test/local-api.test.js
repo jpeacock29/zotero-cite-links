@@ -142,7 +142,21 @@ test('Zotero not running: notice says so, nothing opened', async () => {
   p.settings = { zoteroPort: 1, modifier: 'mod' };
   assert.strictEqual(await p.openCitation('Gifford', null), null);
   assert.deepStrictEqual(opened, []);
-  assert.match(notices.at(-1), /couldn't reach Zotero on port 1/);
+  assert.match(notices.at(-1), /couldn't reach Zotero on port 1 /);
+});
+
+test('Zotero not running on the default port: message leaves the port out', async () => {
+  notices.length = 0;
+  global.window = { open: () => {} };
+  const p = new ZCL();
+  p.settings = { zoteroPort: 23119, modifier: 'mod' };
+  const realRequest = http.request;
+  // Simulate nothing listening on 23119 regardless of the test machine.
+  http.request = (opts, cb) => realRequest({ ...opts, port: 1 }, cb);
+  try {
+    await p.openCitation('Gifford', null);
+  } finally { http.request = realRequest; }
+  assert.strictEqual(notices.at(-1), "Zotero Cite Links: couldn't reach Zotero. Is it running?");
 });
 
 test('found citekey opens the page-corrected URL', async () => {

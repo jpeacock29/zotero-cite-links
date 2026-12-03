@@ -384,7 +384,9 @@ class ZoteroCiteLinks extends Plugin {
       new Notice(
         ping && ping.status === 200
           ? `Zotero Cite Links: citation key @${citekey} not found in Zotero.`
-          : `Zotero Cite Links: couldn't reach Zotero on port ${port}. Is it running?`
+          : port === DEFAULT_SETTINGS.zoteroPort
+            ? "Zotero Cite Links: couldn't reach Zotero. Is it running?"
+            : `Zotero Cite Links: couldn't reach Zotero on port ${port} (set in this plugin's settings). Is it running?`
       );
       return null;
     }
