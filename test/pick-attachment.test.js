@@ -4,7 +4,7 @@ const Module = require('module');
 const path = require('path');
 const realLoad = Module._load;
 Module._load = function (request, ...rest) {
-  if (request === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, Platform: {} };
+  if (request === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, EditorSuggest: class {}, Platform: {} };
   if (request.startsWith('@codemirror/')) return {};
   return realLoad.call(this, request, ...rest);
 };

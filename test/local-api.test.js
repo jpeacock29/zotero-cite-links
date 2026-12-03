@@ -8,7 +8,7 @@ const realLoad = Module._load;
 Module._load = function (request, ...rest) {
   if (request === 'obsidian') {
     return {
-      Plugin: class {}, PluginSettingTab: class {}, Platform: {},
+      Plugin: class {}, PluginSettingTab: class {}, EditorSuggest: class {}, Platform: {},
       Notice: class { constructor(msg) { notices.push(msg); } },
     };
   }

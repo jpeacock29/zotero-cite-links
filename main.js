@@ -1,6 +1,8 @@
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform, loadPdfJs } = require('obsidian');
+const {
+  Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform, EditorSuggest, loadPdfJs,
+} = require('obsidian');
 const { Decoration, ViewPlugin } = require('@codemirror/view');
 const { RangeSetBuilder } = require('@codemirror/state');
 const { syntaxTree, tokenClassNodeProp } = require('@codemirror/language');
@@ -17,6 +19,7 @@ const RPC_TIMEOUT_MS = 2000;
 const DEFAULT_SETTINGS = {
   zoteroPort: 23119,
   modifier: 'mod',
+  autocomplete: true,
 };
 
 // Node `http` is used (not Obsidian's `requestUrl`) because Better BibTeX's
@@ -274,6 +277,110 @@ function pickAttachment(attachments) {
   return ranked.length ? ranked[0].a : null;
 }
 
+// --- Citekey completion -------------------------------------------------------
+// Typing @ plus two or more characters after a space, "[", "(", ";" or ","
+// (so email addresses don't trigger it) suggests matching citekeys.
+const SUGGEST_TRIGGER = /(?:^|[\s[(;,])@([A-Za-z0-9_:.\-]{2,})$/;
+
+function suggestQuery(textBeforeCursor) {
+  const m = String(textBeforeCursor).match(SUGGEST_TRIGGER);
+  return m ? m[1] : null;
+}
+
+function fromLocalItem(it) {
+  const d = (it && it.data) || {};
+  const meta = (it && it.meta) || {};
+  return {
+    citekey: d.citationKey || '',
+    title: d.title || '',
+    authors: (d.creators || []).map((c) => c.lastName || c.name).filter(Boolean),
+    year: String(meta.parsedDate || d.date || '').match(/\d{4}/)?.[0] || '',
+  };
+}
+
+function fromCsl(it) {
+  const parts = it && it.issued && it.issued['date-parts'];
+  return {
+    citekey: (it && (it.citekey || it['citation-key'])) || '',
+    title: (it && it.title) || '',
+    authors: ((it && it.author) || []).map((a) => a.family || a.literal).filter(Boolean),
+    year: parts && parts[0] && parts[0][0] ? String(parts[0][0]) : '',
+  };
+}
+
+function describeSuggestion(s) {
+  const a = s.authors || [];
+  const who = a.length === 0 ? '' : a.length === 1 ? a[0] : a.length === 2 ? `${a[0]} & ${a[1]}` : `${a[0]} et al.`;
+  const head = [who, s.year].filter(Boolean).join(' ');
+  return [head, s.title].filter(Boolean).join(' — ');
+}
+
+// Exact key, then keys starting with the query, then keys containing it, then
+// the rest (title/author matches), keeping the search order within each group.
+function rankSuggestions(query, items, limit = 20) {
+  const q = String(query).toLowerCase();
+  const seen = new Set();
+  const unique = [];
+  for (const s of items) {
+    if (!s || !s.citekey || seen.has(s.citekey)) continue;
+    seen.add(s.citekey);
+    unique.push(s);
+  }
+  const score = (k) => (k === q ? 0 : k.startsWith(q) ? 1 : k.includes(q) ? 2 : 3);
+  return unique
+    .map((s, i) => ({ s, i, k: score(s.citekey.toLowerCase()) }))
+    .sort((x, y) => x.k - y.k || x.i - y.i)
+    .slice(0, limit)
+    .map((x) => x.s);
+}
+
+class CitekeySuggest extends EditorSuggest {
+  constructor(plugin) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.limit = 20;
+    this.setInstructions([
+      { command: '↹ or ↵', purpose: 'insert citekey' },
+      { command: 'esc', purpose: 'dismiss' },
+    ]);
+    // Tab accepts the highlighted suggestion, same as Enter. `suggestions` is
+    // Obsidian-internal, so fall through to normal Tab if it ever goes away.
+    this.scope.register([], 'Tab', (evt) => {
+      const list = this.suggestions;
+      if (list && typeof list.useSelectedItem === 'function') {
+        list.useSelectedItem(evt);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  onTrigger(cursor, editor) {
+    if (!this.plugin.settings.autocomplete) return null;
+    const query = suggestQuery(editor.getLine(cursor.line).slice(0, cursor.ch));
+    if (!query) return null;
+    return { start: { line: cursor.line, ch: cursor.ch - query.length }, end: cursor, query };
+  }
+
+  getSuggestions(context) {
+    return this.plugin.searchCitekeys(context.query);
+  }
+
+  renderSuggestion(s, el) {
+    el.addClass('zcl-suggestion');
+    el.createDiv({ text: s.citekey, cls: 'zcl-suggestion-key' });
+    const desc = describeSuggestion(s);
+    if (desc) el.createDiv({ text: desc, cls: 'zcl-suggestion-desc' });
+  }
+
+  selectSuggestion(s) {
+    const ctx = this.context;
+    if (!ctx) return;
+    ctx.editor.replaceRange(s.citekey, ctx.start, ctx.end);
+    this.close();
+  }
+}
+
 function extractLocator(text, after) {
   const tail = text.slice(after, after + 80);
   const m = tail.match(LOCATOR_RX);
@@ -332,6 +439,7 @@ class ZoteroCiteLinks extends Plugin {
 
     this.registerMarkdownPostProcessor((el) => this.processReadingMode(el));
     this.registerEditorExtension([makeCmPlugin()]);
+    this.registerEditorSuggest(new CitekeySuggest(this));
 
     this.registerDomEvent(document, 'mousedown', this.onMouseDown, { capture: true });
     this.registerDomEvent(document, 'click', this.onClick, { capture: true });
@@ -436,6 +544,28 @@ class ZoteroCiteLinks extends Plugin {
     }
     this.localLibs = libs;
     return libs;
+  }
+
+  // Citekey suggestions: Zotero's local API, else Better BibTeX's search.
+  async searchCitekeys(query) {
+    let items = [];
+    const libs = await this.localLibraries();
+    if (libs) {
+      for (const lib of libs) {
+        const r = await localApiGet(
+          this.settings.zoteroPort,
+          `/api/${lib.api}/items/top?q=${encodeURIComponent(query)}&limit=25`
+        );
+        if (r && r.status === 200 && Array.isArray(r.json)) {
+          items.push(...r.json.map(fromLocalItem).filter((x) => x.citekey));
+        }
+      }
+    }
+    if (!items.length) {
+      const res = await bbtRpc(this.settings.zoteroPort, 'item.search', [query]);
+      if (Array.isArray(res)) items = res.map(fromCsl).filter((x) => x.citekey);
+    }
+    return rankSuggestions(query, items);
   }
 
   // Returns { openUrl, annotations } or null to fall back to Better BibTeX.
@@ -665,6 +795,16 @@ class ZCLSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName('Citekey autocomplete')
+      .setDesc('Suggest citekeys from Zotero after typing @ and two characters. Tab or Enter inserts.')
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.autocomplete).onChange(async (v) => {
+          this.plugin.settings.autocomplete = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
       .setName('Click modifier')
       .setDesc('Which click opens the citation in Zotero.')
       .addDropdown((d) =>
@@ -685,4 +825,5 @@ module.exports = ZoteroCiteLinks;
 module.exports._test = {
   pickAttachment, isSupplementary, computePageParam, toPageAnnotations,
   offsetFromAnnotations, offsetFromPageText, meaningfulLabels, readPdfPageInfo,
+  suggestQuery, rankSuggestions, fromLocalItem, fromCsl, describeSuggestion, CitekeySuggest,
 };

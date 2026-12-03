@@ -30,3 +30,12 @@ body.zcl-mod-held .zcl-cite:hover {
 .cm-hmd-barelink.cm-link:hover {
   text-decoration: none !important;
 }
+
+/* Citekey autocomplete: key on top, author/year/title muted below. */
+.zcl-suggestion-desc {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

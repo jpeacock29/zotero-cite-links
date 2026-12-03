@@ -8,7 +8,7 @@ const fs = require('fs');
 const { pathToFileURL } = require('url');
 const realLoad = Module._load;
 Module._load = function (request, ...rest) {
-  if (request === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, Platform: {}, Notice: class {} };
+  if (request === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, EditorSuggest: class {}, Platform: {}, Notice: class {} };
   if (request.startsWith('@codemirror/')) return {};
   return realLoad.call(this, request, ...rest);
 };
