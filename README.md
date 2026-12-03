@@ -11,11 +11,12 @@ Obsidian's citation-aware plugins (e.g. Pandoc Reference List) show a bibliograp
 ## Requirements
 
 - Obsidian 1.4.0+ (desktop only — uses Node `http` against localhost).
-- [Zotero](https://www.zotero.org/), running, and at least one of:
-  - **Zotero's local API (recommended):** Zotero 8 or later, with Zotero → Settings → Advanced → *Allow other applications on this computer to communicate with Zotero* turned on. Citation keys are read from Zotero's own Citation Key field, and Zotero picks which attachment to open.
-  - **[Better BibTeX](https://retorque.re/zotero-better-bibtex/)**, used automatically when the local API is off or doesn't find a key.
+- [Zotero](https://www.zotero.org/), running.
+- **Recommended setup:**
+  1. Turn on Zotero's local API (Zotero 8 or later): Zotero → Settings → Advanced → *Allow other applications on this computer to communicate with Zotero*.
+  2. Install [Better BibTeX](https://retorque.re/zotero-better-bibtex/) to generate citation keys.
 
-Better BibTeX is **optional** if the local API is on. Note that Zotero doesn't generate citation keys itself, so without Better BibTeX you'd fill in each item's Citation Key field by hand; most people use Better BibTeX to generate them, and then either setup works.
+The plugin works with just one of these. Without the local API, it falls back to Better BibTeX. Without Better BibTeX, it still works, but Zotero doesn't create citation keys on its own, so you'd have to fill in each item's Citation Key field yourself.
 
 This plugin communicates only with your local Zotero (its local API and Better BibTeX's JSON-RPC endpoint) over `127.0.0.1`, to resolve citation keys to their PDF attachments and page locators — no data leaves your machine, and it makes no other network requests.
 
