@@ -11,9 +11,11 @@ Obsidian's citation-aware plugins (e.g. Pandoc Reference List) show a bibliograp
 ## Requirements
 
 - Obsidian 1.4.0+ (desktop only — uses Node `http` against localhost).
-- [Zotero](https://www.zotero.org/) with the [Better BibTeX](https://retorque.re/zotero-better-bibtex/) extension installed and running.
+- [Zotero](https://www.zotero.org/), running. Either:
+  - **Recommended:** Zotero 8 or later with its local API enabled — Zotero → Settings → Advanced → *Allow other applications on this computer to communicate with Zotero*. Citation keys are read from Zotero's own Citation Key field, and Zotero picks which attachment to open; or
+  - the [Better BibTeX](https://retorque.re/zotero-better-bibtex/) extension, used automatically when the local API is off or doesn't find the key.
 
-This plugin communicates only with your local Zotero/Better BibTeX over `127.0.0.1`, to resolve citation keys to their PDF attachments and page locators — no data leaves your machine, and it makes no other network requests.
+This plugin communicates only with your local Zotero (its local API and Better BibTeX's JSON-RPC endpoint) over `127.0.0.1`, to resolve citation keys to their PDF attachments and page locators — no data leaves your machine, and it makes no other network requests.
 
 ## Installation
 
@@ -35,7 +37,7 @@ In Obsidian, open **Settings → Community plugins → Browse**, search for **Zo
 
 ## Settings
 
-- **Zotero port** — Better BibTeX JSON-RPC port. Default `23119`.
+- **Zotero port** — port of Zotero's local HTTP server (used by both the local API and Better BibTeX). Default `23119`.
 - **Click modifier** — choose between Cmd/Ctrl-click (default, doesn't interfere with normal editor text selection) or plain click.
 
 ## Acknowledgements

@@ -53,6 +53,55 @@ function bbtRpc(port, method, params) {
   });
 }
 
+// Zotero's own local API (Zotero 7+; must be enabled under Settings →
+// Advanced → "Allow other applications on this computer to communicate with
+// Zotero", otherwise it answers 403). Preferred over Better BibTeX because
+// item responses carry Zotero's own best attachment (`links.attachment`).
+// Resolves { status, json } or null when Zotero isn't reachable.
+function localApiGet(port, path) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method: 'GET',
+        headers: { Accept: 'application/json', 'Zotero-API-Version': '3' },
+        timeout: RPC_TIMEOUT_MS,
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+          let json = null;
+          try { json = JSON.parse(data); } catch { /* non-JSON error body */ }
+          resolve({ status: res.statusCode, json });
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.end();
+  });
+}
+
+// Local API annotation items → the shape computePageParam expects (the same
+// shape Better BibTeX returns). annotationPosition arrives as a JSON string.
+function toPageAnnotations(children) {
+  if (!Array.isArray(children)) return [];
+  const out = [];
+  for (const c of children) {
+    const d = c && c.data;
+    if (!d || d.itemType !== 'annotation') continue;
+    let pos = d.annotationPosition;
+    if (typeof pos === 'string') {
+      try { pos = JSON.parse(pos); } catch { pos = null; }
+    }
+    out.push({ annotationPageLabel: d.annotationPageLabel, annotationPosition: pos });
+  }
+  return out;
+}
+
 function computePageParam(annotations, requestedPage) {
   if (!requestedPage) return null;
   const n = Number(requestedPage);
@@ -199,6 +248,8 @@ class ZoteroCiteLinks extends Plugin {
       id: 'refresh-libraries',
       name: 'Refresh Zotero library list',
       callback: async () => {
+        this.localLibs = null;
+        await this.localLibraries();
         await this.refreshLibraries();
         new Notice(`zotero-cite-links: searching ${this.libraryNames.join(', ')}`);
       },
@@ -248,7 +299,63 @@ class ZoteroCiteLinks extends Plugin {
     return null;
   }
 
+  // Library list for the local API: [{ api: 'users/0' | 'groups/<id>',
+  // zotero: 'library' | 'groups/<id>' }], or null if the API is unavailable.
+  async localLibraries() {
+    if (this.localLibs) return this.localLibs;
+    const port = this.settings.zoteroPort;
+    const r = await localApiGet(port, '/api/users/0/groups');
+    if (!r || r.status !== 200) {
+      if (r && r.status === 403 && !this.localApiHintShown) {
+        this.localApiHintShown = true;
+        new Notice(
+          'Zotero Cite Links: Zotero\'s local API is off, so Better BibTeX is used instead. ' +
+          'For better attachment choice, enable Zotero → Settings → Advanced → ' +
+          '"Allow other applications on this computer to communicate with Zotero".',
+          15000
+        );
+      }
+      return null;
+    }
+    const libs = [{ api: 'users/0', zotero: 'library' }];
+    for (const g of Array.isArray(r.json) ? r.json : []) {
+      const id = g && (g.id || (g.data && g.data.id));
+      if (id) libs.push({ api: `groups/${id}`, zotero: `groups/${id}` });
+    }
+    this.localLibs = libs;
+    return libs;
+  }
+
+  // Returns { openUrl, annotations } or null to fall back to Better BibTeX.
+  async resolveViaLocalApi(citekey) {
+    const libs = await this.localLibraries();
+    if (!libs) return null;
+    const port = this.settings.zoteroPort;
+    for (const lib of libs) {
+      const r = await localApiGet(
+        port,
+        `/api/${lib.api}/items/top?q=${encodeURIComponent(citekey)}&limit=50`
+      );
+      if (!r || r.status !== 200 || !Array.isArray(r.json)) continue;
+      const item = r.json.find((it) => it && it.data && it.data.citationKey === citekey);
+      if (!item) continue;
+      const best = item.links && item.links.attachment;
+      // attachmentSize is omitted when the file isn't on this machine (issue #2):
+      // select the item rather than open a file that isn't there.
+      if (!best || best.attachmentSize == null) {
+        return { openUrl: `zotero://select/${lib.zotero}/items/${item.key}`, annotations: null };
+      }
+      const attKey = String(best.href).split('/').pop();
+      const kids = await localApiGet(port, `/api/${lib.api}/items/${attKey}/children`);
+      const annotations = kids && kids.status === 200 ? toPageAnnotations(kids.json) : [];
+      return { openUrl: `zotero://open-pdf/${lib.zotero}/items/${attKey}`, annotations };
+    }
+    return null;
+  }
+
   async resolveOpenUrl(citekey) {
+    const viaLocal = await this.resolveViaLocalApi(citekey);
+    if (viaLocal) return viaLocal;
     let attachment = await this.findAttachment(citekey);
     if (!attachment) {
       await this.refreshLibraries();
@@ -392,7 +499,7 @@ class ZCLSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Zotero port')
-      .setDesc('Better BibTeX JSON-RPC port. Default 23119.')
+      .setDesc('Zotero local HTTP server port (local API and Better BibTeX). Default 23119.')
       .addText((t) =>
         t
           .setPlaceholder('23119')
@@ -424,4 +531,4 @@ class ZCLSettingTab extends PluginSettingTab {
 
 module.exports = ZoteroCiteLinks;
 // Exposed for tests; not part of the plugin API.
-module.exports._test = { pickAttachment, isSupplementary, computePageParam };
+module.exports._test = { pickAttachment, isSupplementary, computePageParam, toPageAnnotations };
